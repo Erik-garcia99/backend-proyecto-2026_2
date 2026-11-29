@@ -11,7 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .logs import record_change
 from .permissions import can_edit_map, require_branch_actor
 
-Coordinate = Annotated[float, Field(strict=True, ge=0, le=10000, allow_inf_nan=False)]
+# Esquina previa al giro: puede ser negativa con el contorno girado dentro
+# del mapa. MapDocument valida el límite real, no el de los controles del editor.
+Coordinate = Annotated[float, Field(strict=True, ge=-10000, le=10000, allow_inf_nan=False)]
 Size = Annotated[float, Field(strict=True, ge=1, le=10000, allow_inf_nan=False)]
 
 

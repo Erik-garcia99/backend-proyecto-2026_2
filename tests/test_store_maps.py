@@ -1,5 +1,6 @@
 """Contrato del borrador con BD falsa; no sustituye pruebas SQL en PostgreSQL."""
 import copy
+import math
 import unittest
 from datetime import datetime, timezone
 from uuid import UUID
@@ -191,6 +192,35 @@ class MapDraftTests(unittest.TestCase):
         for value in (float('inf'), float('nan'), float('-inf')):
             with self.assertRaises(ValidationError):
                 MapDocument.model_validate(document(width=value))
+
+    def test_rotated_contour_can_touch_each_edge_and_reopen(self):
+        for width, height in ((30, 8), (8, 30)):
+            for rotation in (45, 90, 270):
+                angle = math.radians(rotation)
+                hw = (abs(math.cos(angle)) * width + abs(math.sin(angle)) * height) / 2
+                hh = (abs(math.sin(angle)) * width + abs(math.cos(angle)) * height) / 2
+                for cx, cy in ((hw, 50), (100 - hw, 50), (50, hh), (50, 100 - hh)):
+                    with self.subTest(size=(width, height), rotation=rotation, center=(cx, cy)):
+                        element = {'id': ELEMENT, 'kind': 'rectangle', 'width': width,
+                                   'height': height, 'x': cx - width / 2, 'y': cy - height / 2,
+                                   'rotation': rotation}
+                        value = document(elements=[element])
+                        base = self.db.row['draft_version'] if self.db.row else 0
+                        response = self.save(base, value)
+                        self.assertEqual(response.status_code, 200, response.text)
+                        reopened = self.client.get(PATH).json()['document']['elements'][0]
+                        for key, expected in element.items():
+                            self.assertEqual(reopened[key], expected)
+
+    def test_signed_coordinates_do_not_allow_visible_geometry_outside_the_map(self):
+        element = {'id': ELEMENT, 'kind': 'rectangle', 'width': 30, 'height': 8,
+                   'x': -11, 'y': 30, 'rotation': 90}
+        self.assertEqual(self.save(value=document(elements=[element])).status_code, 200)
+        for patch in ({'x': -11.1}, {'rotation': 0}, {'x': -10001}, {'y': -20}):
+            with self.subTest(patch=patch):
+                self.assertEqual(self.save(1, document(elements=[{**element, **patch}])).status_code, 422)
+        self.assertEqual(self.db.row['draft_document']['elements'][0]['x'], -11)
+        self.assertEqual(self.db.commits, 1)
 
     def test_audit_failure_rolls_back_the_draft(self):
         from unittest.mock import patch
