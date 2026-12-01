@@ -210,5 +210,45 @@ class CustomerHomeTests(unittest.TestCase):
         self.assertEqual(item['availability_label'], 'Disponible en repisa')
 
 
+    def test_customer_products_uses_shelf_association_as_location(self):
+        detergente = UUID('55555555-5555-4555-8555-555555555555')
+        row = {
+            'id': UUID('11111111-1111-4111-8111-111111111111'),
+            'name': 'Detergente 1L', 'sku': 'DET-001', 'barcode': None, 'description': '',
+            'sale_price': 20.0, 'category_name': 'Limpieza',
+            'shelf_id': detergente, 'shelf_name': 'Detergente', 'location_label': 'Pasillo 3',
+            'has_guide': False, 'roi_status': None,
+        }
+        self.auth_header()
+        connection = FakeConnection(results=[
+            [{'id': BRANCH, 'organization_id': ORG}], {'total': 1}, [row]])
+        with self.use_connection(connection):
+            response = self.client.get(f'/customer/branches/{BRANCH}/products',
+                                       headers={'Authorization': 'Bearer fake'})
+        self.assertEqual(response.status_code, 200, response.text)
+        item = response.json()['items'][0]
+        self.assertEqual(item['shelf_id'], str(detergente))
+        self.assertEqual(item['shelf_name'], 'Detergente')
+        self.assertTrue(any('sh_assoc' in query for query, _ in connection.executed),
+                        'La ubicación debe considerar shelf_product, no solo guía/ROI')
+
+    def test_customer_shelves_counts_associated_products_without_hardware(self):
+        detergente = UUID('55555555-5555-4555-8555-555555555555')
+        self.auth_header()
+        connection = FakeConnection(results=[
+            [{'id': BRANCH, 'organization_id': ORG}], {'total': 1},
+            [{'id': detergente, 'name': 'Detergente', 'location_label': 'Pasillo 3'}],
+            [{'shelf_id': detergente, 'c': 3}], [],
+        ])
+        with self.use_connection(connection):
+            response = self.client.get(f'/customer/branches/{BRANCH}/shelves',
+                                       headers={'Authorization': 'Bearer fake'})
+        self.assertEqual(response.status_code, 200, response.text)
+        item = response.json()['items'][0]
+        self.assertEqual(item['product_count'], 3,
+                         'Los productos asociados sin cámara/LED también cuentan')
+        self.assertTrue(any('shelf_product sp' in query for query, _ in connection.executed))
+
+
 if __name__ == '__main__':
     unittest.main()

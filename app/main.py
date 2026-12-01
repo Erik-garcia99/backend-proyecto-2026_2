@@ -10,10 +10,13 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from psycopg.errors import UniqueViolation
 from . import db
 from .shelf_products import create_router as shelf_products_router
+from .store_maps import create_router as store_maps_router
+from .map_sheets import create_router as map_sheets_router
 from .physical_config import create_router as physical_config_router
 from .logs import create_router as logs_router
 from .people import create_router as people_router
-from .roi_classification import create_router as roi_classification_router
+from .roi_classification import (create_router as roi_classification_router,
+                                 customer_availability as map_customer_availability)
 from .alerts import create_router as alerts_router, monitor as alerts_monitor
 from .visual_alerts import monitor as visual_alerts_monitor
 from .calibrations import CalibrationError, create_router as calibrations_router
@@ -444,6 +447,8 @@ app.include_router(rois_router(current_user, db.get_connection, gateway_hub))
 app.include_router(calibrations_router(current_user, db.get_connection, gateway_hub))
 app.include_router(telemetry_router(current_user, db.get_connection))
 app.include_router(shelf_products_router(current_user, db.get_connection))
+app.include_router(store_maps_router(current_user, db.get_connection))
+app.include_router(map_sheets_router(current_user, db.get_connection))
 app.include_router(physical_config_router(current_user, db.get_connection))
 app.include_router(logs_router(current_user, db.get_connection))
 app.include_router(people_router(current_user, db.get_connection))
@@ -534,18 +539,6 @@ def customer_branches(page: int = Query(1, ge=1),
     )
 
 
-def map_customer_availability(roi_status: str | None) -> tuple[str, str]:
-    if not roi_status or roi_status in ('unknown', 'no_data', 'stale'):
-        return 'no_data', 'Sin información reciente'
-    if roi_status in ('adequate', 'medium'):
-        return 'available', 'Disponible en repisa'
-    if roi_status == 'low':
-        return 'low', 'Disponibilidad baja'
-    if roi_status in ('empty', 'out_of_stock'):
-        return 'out_of_stock', 'Agotado en repisa'
-    return 'no_data', 'Sin información reciente'
-
-
 @app.get('/customer/branches/{branch_id}/categories', response_model=CustomerCategoriesResponse)
 def customer_categories(branch_id: UUID, user=Depends(current_user)):
     with db.get_connection() as connection:
@@ -594,20 +587,28 @@ def customer_products(branch_id: UUID,
         total_pages = (total + page_size - 1) // page_size if total > 0 else 1
         offset = (page - 1) * page_size
 
-        query_params = [branch_id, branch_id, branch_id]
+        query_params = [branch_id, branch_id, branch_id, branch_id, branch_id]
         query_params.extend(params)
         query_params.extend([page_size, offset])
 
         query_sql = f'''
             SELECT p.id, p.name, p.sku, p.barcode, p.description, p.sale_price,
                    c.name AS category_name,
-                   COALESCE(sh_guide.id, sh_roi.id) AS shelf_id,
-                   COALESCE(sh_guide.name, sh_roi.name) AS shelf_name,
-                   COALESCE(sh_guide.location_label, sh_roi.location_label) AS location_label,
+                   COALESCE(sh_assoc.id, sh_guide.id, sh_roi.id) AS shelf_id,
+                   COALESCE(sh_assoc.name, sh_guide.name, sh_roi.name) AS shelf_name,
+                   COALESCE(sh_assoc.location_label, sh_guide.location_label,
+                            sh_roi.location_label) AS location_label,
                    CASE WHEN gpl.id IS NOT NULL THEN TRUE ELSE FALSE END AS has_guide,
                    rs.status AS roi_status
             FROM product p
             LEFT JOIN product_category c ON c.id = p.category_id
+            LEFT JOIN LATERAL (
+                SELECT s.id, s.name, s.location_label
+                  FROM shelf_product sp
+                  JOIN shelf s ON s.id=sp.shelf_id AND s.branch_id=%s AND s.is_active
+                 WHERE sp.product_id=p.id AND sp.branch_id=%s
+                 LIMIT 1
+            ) sh_assoc ON TRUE
             LEFT JOIN guide_product_light gpl ON gpl.product_id = p.id AND gpl.branch_id = %s
             LEFT JOIN led_guide_point lgp ON lgp.id = gpl.guide_point_id
             LEFT JOIN shelf sh_guide ON sh_guide.id = lgp.shelf_id AND sh_guide.is_active = TRUE
@@ -690,6 +691,12 @@ def customer_shelves(branch_id: UUID,
         if shelf_ids:
             for row in connection.execute(
                     '''SELECT shelf_id, COUNT(DISTINCT product_id) AS c FROM (
+                           SELECT sp.shelf_id AS shelf_id, sp.product_id AS product_id
+                             FROM shelf_product sp
+                             JOIN product p ON p.id=sp.product_id AND p.is_active
+                            WHERE sp.branch_id=%s AND sp.shelf_id = ANY(%s)
+                              AND p.organization_id=%s
+                           UNION
                            SELECT r.shelf_id AS shelf_id, r.product_id AS product_id
                              FROM roi r
                              JOIN product p ON p.id=r.product_id AND p.is_active
@@ -703,7 +710,8 @@ def customer_shelves(branch_id: UUID,
                             WHERE gpl.branch_id=%s AND gp.shelf_id = ANY(%s)
                               AND p.organization_id=%s
                        ) t GROUP BY shelf_id''',
-                    (shelf_ids, org_id, branch_id, shelf_ids, org_id)).fetchall():
+                    (branch_id, shelf_ids, org_id, shelf_ids, org_id,
+                     branch_id, shelf_ids, org_id)).fetchall():
                 product_counts[row['shelf_id']] = int(row['c'] or 0)
             for row in connection.execute(
                     '''SELECT gp.shelf_id, COUNT(DISTINCT gpl.product_id) AS c

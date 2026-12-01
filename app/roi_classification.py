@@ -29,6 +29,19 @@ HYSTERESIS_PCT = 2
 JUMP_LIMIT_PCT = 40
 JUMP_REPEAT_PCT = 5
 
+
+def customer_availability(roi_status: str | None) -> tuple[str, str]:
+    """Estado de ROI → estado y etiqueta para el cliente (sin inventar datos)."""
+    if not roi_status or roi_status in ('unknown', 'no_data', 'stale'):
+        return 'no_data', 'Sin información reciente'
+    if roi_status in ('adequate', 'medium'):
+        return 'available', 'Disponible en repisa'
+    if roi_status == 'low':
+        return 'low', 'Disponibilidad baja'
+    if roi_status in ('empty', 'out_of_stock'):
+        return 'out_of_stock', 'Agotado en repisa'
+    return 'no_data', 'Sin información reciente'
+
 StateCode = Literal['unknown', 'empty', 'low', 'medium', 'adequate']
 Quality = Literal['ok', 'stale', 'no_data', 'camera_moved', 'not_calibrated']
 

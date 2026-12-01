@@ -112,6 +112,48 @@ class ShelfProductsTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertFalse(response.json()[0]['active'])
 
+    def test_assignments_are_listed_for_the_branch(self):
+        rows = [{'shelf_id': SHELF, 'product_id': PRODUCT, 'shelf_name': 'Estante A',
+                 'product_name': 'Leche', 'sku': 'SKU-1'}]
+        connection = FakeConnection(lambda sql, params: result(rows=rows))
+        response = self.client(connection).get(f'/branches/{BRANCH}/shelf-products')
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()[0]['shelfId'], str(SHELF))
+        self.assertEqual(response.json()[0]['productId'], str(PRODUCT))
+        self.assertEqual(response.headers['cache-control'], 'no-store')
+
+    def test_add_product_rejects_one_already_in_another_shelf(self):
+        def handler(sql, params):
+            if 'FROM shelf ' in sql:
+                return result(row={'id': SHELF})
+            if 'FROM product WHERE' in sql:
+                return result(row={'id': PRODUCT, 'name': 'Leche', 'sku': 'SKU-1'})
+            if 'FROM shelf_product sp' in sql:
+                return result(row={'shelf_name': 'Estante B'})
+            raise AssertionError(sql)
+        connection = FakeConnection(handler)
+        response = self.client(connection).post(
+            f'/branches/{BRANCH}/shelves/{SHELF}/products', json={'product_id': str(PRODUCT)})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertIn('Estante B', response.json()['detail'])
+        self.assertEqual(connection.commits, 0)
+
+    def test_add_product_accepts_when_it_is_not_in_another_shelf(self):
+        def handler(sql, params):
+            if 'FROM shelf ' in sql:
+                return result(row={'id': SHELF})
+            if 'FROM product WHERE' in sql:
+                return result(row={'id': PRODUCT, 'name': 'Leche', 'sku': 'SKU-1'})
+            if 'FROM shelf_product sp' in sql:
+                return result(row=None)
+            return result()
+
+        connection = FakeConnection(handler)
+        response = self.client(connection).post(
+            f'/branches/{BRANCH}/shelves/{SHELF}/products', json={'product_id': str(PRODUCT)})
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(connection.commits, 1)
+
     def test_remove_product_blocks_when_a_light_points_to_it(self):
         def handler(sql, params):
             if 'FROM guide_product_light' in sql:
