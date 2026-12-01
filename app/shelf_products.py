@@ -138,6 +138,25 @@ def create_router(current_user, get_connection):
         response.headers['Cache-Control'] = 'no-store'
         return {'id': str(shelf_id), 'deleted': True}
 
+    @router.get('/branches/{branch_id}/shelf-products')
+    def list_assignments(branch_id: UUID, response: Response, user=Depends(current_user)):
+        """Dónde está cada producto ya colocado, para no ofrecerlo dos veces."""
+        with get_connection() as connection:
+            require_branch_actor(connection, branch_id, user, admin=True, staff=True)
+            rows = connection.execute(
+                '''SELECT sp.shelf_id, sp.product_id, s.name AS shelf_name,
+                          p.name AS product_name, p.sku
+                     FROM shelf_product sp
+                     JOIN shelf s ON s.id=sp.shelf_id
+                     JOIN product p ON p.id=sp.product_id AND p.is_active
+                    WHERE sp.branch_id=%s AND s.is_active
+                    ORDER BY p.name, s.name''',
+                (branch_id,)).fetchall()
+        response.headers['Cache-Control'] = 'no-store'
+        return [{'shelfId': str(row['shelf_id']), 'productId': str(row['product_id']),
+                 'shelfName': row['shelf_name'], 'productName': row['product_name'],
+                 'sku': row['sku']} for row in rows]
+
     @router.get('/branches/{branch_id}/shelves/{shelf_id}/products')
     def list_products(branch_id: UUID, shelf_id: UUID, response: Response,
                       user=Depends(current_user)):
@@ -169,6 +188,19 @@ def create_router(current_user, get_connection):
                 (body.product_id, branch['organization_id'])).fetchone()
             if not product:
                 raise HTTPException(404, 'Producto no encontrado en esta sucursal')
+            # Un producto se asocia como máximo a un estante por sucursal. La
+            # llave (shelf_id, product_id) no lo impedía: un mismo UUID podía
+            # insertarse en dos repisas y aparecer dos veces en la ficha.
+            other = connection.execute(
+                '''SELECT s.name AS shelf_name FROM shelf_product sp
+                     JOIN shelf s ON s.id=sp.shelf_id
+                    WHERE sp.product_id=%s AND sp.branch_id=%s AND sp.shelf_id<>%s
+                    LIMIT 1''',
+                (body.product_id, branch_id, shelf_id)).fetchone()
+            if other:
+                raise HTTPException(409,
+                    f'Este producto ya está en el estante {other["shelf_name"]}. '
+                    'Quítalo de ahí antes de agregarlo aquí.')
             try:
                 connection.execute(
                     '''INSERT INTO shelf_product(shelf_id, product_id, branch_id, created_by)
