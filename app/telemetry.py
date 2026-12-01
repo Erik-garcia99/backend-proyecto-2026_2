@@ -15,6 +15,8 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
+from .branches import evaluate_branch_schedule
+
 log = logging.getLogger(__name__)
 
 
@@ -449,6 +451,8 @@ def create_router(current_user, get_connection):
     def branches(response: Response, user=Depends(current_user)):
         with get_connection() as connection:
             rows = connection.execute('''SELECT b.id,b.name,b.organization_id,
+                    b.timezone,b.business_category,b.opening_time,b.closing_time,
+                    b.operating_days,b.is_temporarily_closed,
                     COALESCE(g.is_online,FALSE) AS is_online
                 FROM branch b
                 JOIN organization o ON o.id=b.organization_id
@@ -458,7 +462,24 @@ def create_router(current_user, get_connection):
                 (user['is_superuser'], user['organization_id'], user['role'].lower() in {'owner', 'gerencia'},
                  user['branch_id'])).fetchall()
         response.headers['Cache-Control'] = 'no-store'
-        return [{'id': str(row['id']), 'name': row['name'], 'is_online': bool(row['is_online'])} for row in rows]
+        items = []
+        for row in rows:
+            sched = evaluate_branch_schedule(row)
+            gateway_online = bool(row['is_online'])
+            items.append({
+                'id': str(row['id']),
+                'name': row['name'],
+                'is_online': gateway_online and (sched['is_open'] is not False),
+                'gateway_online': gateway_online,
+                'is_open': sched['is_open'],
+                'schedule_status': sched['schedule_status'],
+                'schedule_label': sched['schedule_label'],
+                'opening_time': sched['opening_time'],
+                'closing_time': sched['closing_time'],
+                'timezone': row.get('timezone'),
+                'business_category': row.get('business_category'),
+            })
+        return items
 
     def authorized_branch(branch_id, user):
         with get_connection() as connection:

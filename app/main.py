@@ -14,6 +14,8 @@ from .store_maps import create_router as store_maps_router
 from .map_sheets import create_router as map_sheets_router
 from .physical_config import create_router as physical_config_router
 from .logs import create_router as logs_router
+from .branches import (create_router as branches_router, evaluate_branch_schedule,
+                       normalize_operating_days, parse_time_value, format_time_value)
 from .people import create_router as people_router
 from .roi_classification import (create_router as roi_classification_router,
                                  customer_availability as map_customer_availability)
@@ -398,6 +400,16 @@ def update_preferences(request:NotificationPreferencesUpdate,user=Depends(curren
 @app.post('/branches',response_model=BranchCreatedResponse,status_code=201)
 def create_branch(request: BranchCreateRequest,response:Response,creator=Depends(current_user)):
     branch_token=generate_registration_token()
+    try:
+        open_t = format_time_value(parse_time_value(request.opening_time)) if request.opening_time else None
+        close_t = format_time_value(parse_time_value(request.closing_time)) if request.closing_time else None
+        days = normalize_operating_days(request.operating_days)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    if (open_t is None) != (close_t is None):
+        raise HTTPException(422, 'Debes indicar tanto la hora de apertura como la hora de cierre')
+    if open_t is not None and open_t == close_t:
+        raise HTTPException(422, 'La hora de apertura y cierre no pueden ser iguales')
     with db.get_connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute('''SELECT t.id,t.business_id FROM business_registration_token t
@@ -409,8 +421,11 @@ def create_branch(request: BranchCreateRequest,response:Response,creator=Depends
             if not creator['is_superuser'] and not (creator['role'].lower()=='owner' and creator['organization_id']==token['business_id']):
                 raise HTTPException(403,'Se requiere SUDO o OWNER de esta empresa')
             code='SUC-'+uuid4().hex[:8].upper()
-            cursor.execute('''INSERT INTO branch(organization_id,name,branch_code,address,timezone,business_category)
-                VALUES(%s,%s,%s,%s,%s,%s) RETURNING *''',(token['business_id'],request.name,code,request.address,request.timezone,request.category))
+            cursor.execute('''INSERT INTO branch(organization_id,name,branch_code,address,timezone,business_category,
+                    opening_time,closing_time,operating_days,max_capacity_people,phone,description)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *''',
+                (token['business_id'],request.name,code,request.address,request.timezone,request.category,
+                 open_t,close_t,days,request.max_capacity_people,request.phone or None,request.description or None))
             branch=cursor.fetchone()
             cursor.execute('''INSERT INTO organization_token(organization_id,branch_id,token_hash,token_prefix,created_by)
                 VALUES(%s,%s,%s,%s,%s)''',(branch['organization_id'],branch['id'],hash_registration_token(branch_token),branch_token[:8],creator['id']))
@@ -451,6 +466,7 @@ app.include_router(store_maps_router(current_user, db.get_connection))
 app.include_router(map_sheets_router(current_user, db.get_connection))
 app.include_router(physical_config_router(current_user, db.get_connection))
 app.include_router(logs_router(current_user, db.get_connection))
+app.include_router(branches_router(current_user, db.get_connection))
 app.include_router(people_router(current_user, db.get_connection))
 app.include_router(roi_classification_router(current_user, db.get_connection))
 app.include_router(pos_router(current_user, db.get_connection))
@@ -512,7 +528,9 @@ def customer_branches(page: int = Query(1, ge=1),
         query_params.extend([page_size, offset])
 
         rows = connection.execute(
-            f'''SELECT b.id, b.name, b.address, b.business_category, b.max_capacity_people
+            f'''SELECT b.id, b.name, b.address, b.business_category, b.max_capacity_people,
+                       b.timezone, b.opening_time, b.closing_time, b.operating_days,
+                       b.phone, b.description, b.is_temporarily_closed
                 FROM branch b
                 WHERE {where_sql}
                 ORDER BY b.name ASC
@@ -520,16 +538,27 @@ def customer_branches(page: int = Query(1, ge=1),
             tuple(query_params)
         ).fetchall()
 
-    items = [
-        CustomerBranchItem(
+    items = []
+    for r in rows:
+        sched = evaluate_branch_schedule(r)
+        items.append(CustomerBranchItem(
             id=str(r['id']),
             name=r['name'],
             address=r.get('address'),
             business_category=r.get('business_category'),
             max_capacity_people=r.get('max_capacity_people'),
-        )
-        for r in rows
-    ]
+            timezone=r.get('timezone'),
+            opening_time=sched['opening_time'],
+            closing_time=sched['closing_time'],
+            operating_days=sched['operating_days'],
+            phone=r.get('phone'),
+            description=r.get('description'),
+            is_temporarily_closed=sched['is_temporarily_closed'],
+            is_open=sched['is_open'],
+            is_online=(sched['is_open'] is not False),
+            schedule_status=sched['schedule_status'],
+            schedule_label=sched['schedule_label'],
+        ))
     return CustomerBranchesResponse(
         items=items,
         total=total,
@@ -757,12 +786,26 @@ def customer_home(branch_id: UUID, user=Depends(current_user)):
     near_pct = float(branch.get('occupancy_near_pct') or 80.0)
     max_cap = branch.get('max_capacity_people')
     level = classify_occupancy(occupancy.occupancy, occupancy.status, max_cap, near_pct)
+    sched = evaluate_branch_schedule(branch)
     return CustomerHomeResponse(branch_id=str(branch['id']), branch_name=branch.get('name') or 'Sucursal',
                                occupancy=occupancy.occupancy, measured_at=occupancy.measured_at,
                                age_seconds=occupancy.age_seconds,
                                stale_after_seconds=occupancy.stale_after_seconds,
                                status=occupancy.status, has_catalog=True,
-                               occupancy_level=level, max_capacity_people=max_cap)
+                               occupancy_level=level, max_capacity_people=max_cap,
+                               address=branch.get('address'),
+                               business_category=branch.get('business_category'),
+                               timezone=branch.get('timezone'),
+                               opening_time=sched['opening_time'],
+                               closing_time=sched['closing_time'],
+                               operating_days=sched['operating_days'],
+                               phone=branch.get('phone'),
+                               description=branch.get('description'),
+                               is_temporarily_closed=sched['is_temporarily_closed'],
+                               is_open=sched['is_open'],
+                               is_online=(sched['is_open'] is not False),
+                               schedule_status=sched['schedule_status'],
+                               schedule_label=sched['schedule_label'])
 @app.get('/customer/purchases', response_model=CustomerPurchasesResponse)
 def customer_purchases(page: int = Query(1, ge=1),
                        page_size: int = Query(5, ge=1, le=20),

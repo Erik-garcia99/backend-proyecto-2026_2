@@ -38,6 +38,17 @@ class CustomerBranchItem(BaseModel):
     address: str | None = None
     business_category: str | None = None
     max_capacity_people: int | None = None
+    timezone: str | None = None
+    opening_time: str | None = None
+    closing_time: str | None = None
+    operating_days: list[int] = [1, 2, 3, 4, 5, 6, 7]
+    phone: str | None = None
+    description: str | None = None
+    is_temporarily_closed: bool = False
+    is_open: bool | None = None
+    is_online: bool = True
+    schedule_status: str = 'unconfigured'
+    schedule_label: str = 'Sin horario configurado'
 
 
 class CustomerBranchesResponse(BaseModel):
@@ -103,6 +114,19 @@ class CustomerHomeResponse(BaseModel):
     has_catalog: bool = True
     occupancy_level: str | None = None
     max_capacity_people: int | None = None
+    address: str | None = None
+    business_category: str | None = None
+    timezone: str | None = None
+    opening_time: str | None = None
+    closing_time: str | None = None
+    operating_days: list[int] = [1, 2, 3, 4, 5, 6, 7]
+    phone: str | None = None
+    description: str | None = None
+    is_temporarily_closed: bool = False
+    is_open: bool | None = None
+    is_online: bool = True
+    schedule_status: str = 'unconfigured'
+    schedule_label: str = 'Sin horario configurado'
 
 
 class CustomerPurchaseItem(BaseModel):
@@ -213,6 +237,12 @@ class BranchCreateRequest(BaseModel):
     address: str = Field(min_length=5, max_length=255)
     timezone: str = Field(min_length=1, max_length=64)
     category: str = Field(min_length=1, max_length=100)
+    opening_time: str | None = Field(default=None, max_length=8)
+    closing_time: str | None = Field(default=None, max_length=8)
+    operating_days: list[int] | None = None
+    max_capacity_people: int | None = Field(default=None, ge=1, le=100000)
+    phone: str | None = Field(default=None, max_length=30)
+    description: str | None = Field(default=None, max_length=400)
 
 
 class BranchResponse(BaseModel):

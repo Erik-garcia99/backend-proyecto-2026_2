@@ -295,9 +295,37 @@ class RouterTests(unittest.TestCase):
     def test_branch_list_scopes_sql_and_returns_only_public_fields(self):
         self.connection.execute.return_value.fetchall.return_value = [{**self.branch, 'name': 'Piloto', 'is_online': False}]
         response = self.client.get('/telemetry/branches')
-        self.assertEqual(response.json(), [{'id': str(BRANCH), 'name': 'Piloto', 'is_online': False}])
+        self.assertEqual(response.json(), [{
+            'id': str(BRANCH),
+            'name': 'Piloto',
+            'is_online': False,
+            'gateway_online': False,
+            'is_open': None,
+            'schedule_status': 'unconfigured',
+            'schedule_label': 'Sin horario configurado',
+            'opening_time': None,
+            'closing_time': None,
+            'timezone': None,
+            'business_category': None,
+        }])
         self.assertEqual(self.connection.execute.call_args.args[1], (False, ORG, False, BRANCH))
         self.assertEqual(response.headers['Cache-Control'], 'no-store')
+
+    def test_branch_list_marks_closed_branch_offline_even_with_online_gateway(self):
+        self.connection.execute.return_value.fetchall.return_value = [{
+            **self.branch,
+            'name': 'Piloto',
+            'is_online': True,
+            'is_temporarily_closed': True,
+            'timezone': 'America/Tijuana',
+            'business_category': 'Farmacia',
+        }]
+        response = self.client.get('/telemetry/branches')
+        item = response.json()[0]
+        self.assertTrue(item['gateway_online'])
+        self.assertFalse(item['is_open'])
+        self.assertFalse(item['is_online'])
+        self.assertEqual(item['schedule_status'], 'temporarily_closed')
 
 
 if __name__ == '__main__':

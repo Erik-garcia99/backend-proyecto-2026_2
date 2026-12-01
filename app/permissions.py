@@ -47,6 +47,11 @@ def can_edit_map(user):
     return is_superuser(user) or role(user) in {'owner', 'manager', 'gerencia'}
 
 
+def can_edit_branch(user):
+    """Información, horario y capacidad de la tienda: owner, manager, gerencia o SUDO."""
+    return is_superuser(user) or role(user) in {'owner', 'manager', 'gerencia'}
+
+
 def is_staff(user):
     """E: empleado/personal sin funciones administrativas."""
     return role(user) in STAFF_ROLES
@@ -103,7 +108,11 @@ def require_branch_actor(connection, branch_id, user, *, admin=False, staff=Fals
                     ((ADMIN, admin), (STAFF, staff), (CUSTOMER, customer)) if flag)
     require_actor(user, *allowed)
     branch = connection.execute(
-        '''SELECT b.id, b.organization_id, b.name, b.address, b.max_capacity_people, b.occupancy_near_pct FROM branch b
+        '''SELECT b.id, b.organization_id, b.name, b.address, b.timezone,
+                  b.business_category, b.max_capacity_people, b.occupancy_near_pct,
+                  b.opening_time, b.closing_time, b.operating_days,
+                  b.phone, b.description, b.is_temporarily_closed
+           FROM branch b
            JOIN organization o ON o.id=b.organization_id
            WHERE b.id=%s AND b.is_active AND o.is_active''',
         (branch_id,)).fetchone()
