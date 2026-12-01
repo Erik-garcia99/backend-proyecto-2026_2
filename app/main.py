@@ -11,10 +11,12 @@ from psycopg.errors import UniqueViolation
 from . import db
 from .shelf_products import create_router as shelf_products_router
 from .store_maps import create_router as store_maps_router
+from .map_sheets import create_router as map_sheets_router
 from .physical_config import create_router as physical_config_router
 from .logs import create_router as logs_router
 from .people import create_router as people_router
-from .roi_classification import create_router as roi_classification_router
+from .roi_classification import (create_router as roi_classification_router,
+                                 customer_availability as map_customer_availability)
 from .alerts import create_router as alerts_router, monitor as alerts_monitor
 from .visual_alerts import monitor as visual_alerts_monitor
 from .calibrations import CalibrationError, create_router as calibrations_router
@@ -446,6 +448,7 @@ app.include_router(calibrations_router(current_user, db.get_connection, gateway_
 app.include_router(telemetry_router(current_user, db.get_connection))
 app.include_router(shelf_products_router(current_user, db.get_connection))
 app.include_router(store_maps_router(current_user, db.get_connection))
+app.include_router(map_sheets_router(current_user, db.get_connection))
 app.include_router(physical_config_router(current_user, db.get_connection))
 app.include_router(logs_router(current_user, db.get_connection))
 app.include_router(people_router(current_user, db.get_connection))
@@ -534,18 +537,6 @@ def customer_branches(page: int = Query(1, ge=1),
         page_size=page_size,
         total_pages=total_pages
     )
-
-
-def map_customer_availability(roi_status: str | None) -> tuple[str, str]:
-    if not roi_status or roi_status in ('unknown', 'no_data', 'stale'):
-        return 'no_data', 'Sin información reciente'
-    if roi_status in ('adequate', 'medium'):
-        return 'available', 'Disponible en repisa'
-    if roi_status == 'low':
-        return 'low', 'Disponibilidad baja'
-    if roi_status in ('empty', 'out_of_stock'):
-        return 'out_of_stock', 'Agotado en repisa'
-    return 'no_data', 'Sin información reciente'
 
 
 @app.get('/customer/branches/{branch_id}/categories', response_model=CustomerCategoriesResponse)
