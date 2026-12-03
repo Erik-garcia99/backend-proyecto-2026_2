@@ -84,9 +84,9 @@ def visual_episode(connection, *, row, quality, status):
 
     severity = 'critical' if desired == 'stock_empty' else 'warning'
     label = 'Agotado' if desired == 'stock_empty' else 'Bajo'
-    message = (f"Repisa {row.get('shelf_name') or 'sin nombre'}: producto "
+    message = (f"{row.get('shelf_name') or 'Repisa sin nombre'}: producto "
                f"{row.get('sku') or 'sin SKU'} en estado {label} con "
-               f"{row.get('occupancy_pct')}% de ocupación visual.")
+               f"{_jsonable(row.get('occupancy_pct'))}% de ocupación visual.")
     inserted = connection.execute(
         """INSERT INTO alert(branch_id,alert_type,severity,node_id,gateway_id,message,
              metadata,dedupe_key) VALUES(%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
