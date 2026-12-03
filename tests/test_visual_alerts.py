@@ -132,6 +132,33 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(len(conn.inserts), 1)
         self.assertEqual(conn.inserts[0]['args'][1], 'stock_low')
 
+    def test_unknown_status_with_fresh_timestamp_does_not_close_episode(self):
+        class ScanConnection(FakeConnection):
+            def execute(self, sql, args=()):
+                if 'SELECT DISTINCT s.branch_id' in sql:
+                    result = Mock()
+                    result.fetchall.return_value = [{'branch_id': B}]
+                    return result
+                if 'FROM roi r' in sql:
+                    result = Mock()
+                    result.fetchall.return_value = [{**ROW, 'last_reading_at': NOW,
+                                                     'calibration_status': 'calibrated',
+                                                     'status': 'unknown'}]
+                    return result
+                return super().execute(sql, args)
+
+        conn = ScanConnection(existing=[{'id': UUID(int=7), 'alert_type': 'stock_empty',
+                                         'status': 'open'}])
+
+        @contextmanager
+        def connect():
+            yield conn
+
+        with patch('app.visual_alerts.scan_branch_states'):
+            scan_visual_states(connect)
+        self.assertEqual(len(conn.resolved), 0)
+        self.assertEqual(len(conn.inserts), 0)
+
     def test_only_active_branches_and_organizations_are_scanned(self):
         class CaptureConnection(FakeConnection):
             def __init__(self):

@@ -125,6 +125,11 @@ def scan_visual_states(get_connection, reader=None):
                     age = max(0, int((datetime.now(timezone.utc) - last).total_seconds())) if last else None
                     if row['calibration_status'] != 'calibrated':
                         quality = 'not_calibrated'
+                    elif row.get('status') == 'unknown':
+                        # Un frame inválido / dato vencido puso el estado en
+                        # `unknown` sin borrar `last_reading_at`: NO es una
+                        # recuperación y no debe cerrar el episodio abierto.
+                        quality = 'no_data'
                     elif age is None:
                         quality = 'no_data'
                     elif age >= ALERT_STALE_SECONDS:

@@ -72,12 +72,12 @@ def profile_for(level):
 
 def _node_rows(connection, branch_id):
     return connection.execute(
-        '''SELECT n.id AS node_id, n.esp_id, g.rpi_identifier
+        '''SELECT n.id AS node_id, g.rpi_identifier
              FROM shelf s
              JOIN esp32_node n ON n.id=s.camera_node_id
              LEFT JOIN gateway g ON g.id=n.gateway_id AND g.is_active
             WHERE s.branch_id=%s AND s.is_active AND n.is_active
-            ORDER BY n.esp_id''', (branch_id,)).fetchall()
+            ORDER BY n.id''', (branch_id,)).fetchall()
 
 
 async def send_profile(get_connection, hub, branch_id, level, *, reader=None,

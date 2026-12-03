@@ -37,7 +37,7 @@ class OccupancyProfileTests(unittest.TestCase):
                      'organization_id': UUID('33333333-3333-4333-8333-333333333333'),
                      'branch_id': BRANCH}
         self.branch_row = {'max_capacity_people': 100, 'occupancy_near_pct': 80}
-        self.node_row = {'node_id': NODE, 'esp_id': 'CAM-1', 'rpi_identifier': 'rpi-1'}
+        self.node_row = {'node_id': NODE, 'rpi_identifier': 'rpi-1'}
         self.hub = SimpleNamespace(send=AsyncMock(
             return_value={'ok': True, 'data': {'ok': True}}))
         self.require = patch.object(profiles, 'require_branch_actor',
@@ -123,6 +123,17 @@ class OccupancyProfileTests(unittest.TestCase):
         self.assertIn('req_id', payload)
         self.assertIn('seq', payload)
         self.assertTrue(response.json()['nodes'][0]['ok'])
+
+    def test_node_query_does_not_require_nonexistent_esp_id_column(self):
+        def handler(sql, params):
+            self.assertNotIn('esp_id', sql)
+            self.assertIn('n.id AS node_id', sql)
+            self.assertIn('ORDER BY n.id', sql)
+            self.assertEqual(params, (BRANCH,))
+            return result(rows=[self.node_row])
+
+        rows = profiles._node_rows(FakeConnection(handler), BRANCH)
+        self.assertEqual(rows, [self.node_row])
 
     def test_post_profile_rejects_unknown(self):
         client = self.client(lambda settings, branch_id: occupancy(50))
