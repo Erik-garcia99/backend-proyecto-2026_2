@@ -208,8 +208,11 @@ def create_router(current_user, get_connection):
                     ORDER BY triggered_at DESC,id DESC LIMIT %s OFFSET %s""",
                 tuple(args + [limit + 1, offset])).fetchall()
         response.headers['Cache-Control'] = 'no-store'
+        # Salud de ambos productores: heartbeat y visual de F-18 (stock).
+        from . import visual_alerts
         return {'items': rows[:limit], 'has_more': len(rows) > limit,
                 'monitor': dict(monitor_health),
+                'visual_monitor': dict(visual_alerts.monitor_health),
                 'sources': {
                     'node_offline': 'signed_heartbeat_monitor',
                     'stock_low': 'roi_state_monitor',

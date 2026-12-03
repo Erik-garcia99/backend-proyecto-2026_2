@@ -112,7 +112,7 @@ def scan_visual_states(get_connection, reader=None):
                         quality = 'not_calibrated'
                     elif age is None:
                         quality = 'no_data'
-                    elif age >= 60:
+                    elif age >= ALERT_STALE_SECONDS:
                         quality = 'stale'
                     else:
                         quality = 'ok'

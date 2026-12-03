@@ -58,6 +58,7 @@ class AlertsApiTest(unittest.TestCase):
         self.assertEqual(data['sources']['stock_low'], 'roi_state_monitor')
         self.assertEqual(data['sources']['environment'], 'not_connected')
         self.assertIn('monitor', data)
+        self.assertIn('visual_monitor', data)
 
     def test_low_stock_preference_hides_stock_alerts_for_that_user(self):
         self.connection.row = {'low_stock': False}
