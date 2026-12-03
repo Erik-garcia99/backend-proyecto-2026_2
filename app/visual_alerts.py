@@ -9,6 +9,8 @@ no crea otra bandeja ni modifica inventario lógico (F-21, C-17).
 import asyncio
 import logging
 from datetime import datetime, timezone
+from decimal import Decimal
+from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
@@ -27,14 +29,23 @@ monitor_health = {'last_success_at': None, 'error': False,
                   'last_error': None, 'states': 0, 'episodes': 0}
 
 
+def _jsonable(value):
+    """PostgreSQL devuelve numeric como Decimal; jsonb no lo serializa."""
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, UUID):
+        return str(value)
+    return value
+
+
 def _metadata(row, status, occupancy_pct):
     return {
         'source': 'roi_state_monitor', 'roi_id': str(row['roi_id']),
-        'product_id': str(row['product_id']), 'sku': row.get('sku'),
-        'shelf_name': row.get('shelf_name'), 'status': status,
-        'occupancy_pct': occupancy_pct,
-        'config_version': row.get('config_version'),
-        'calibration_version': row.get('calibration_version'),
+        'product_id': str(row['product_id']), 'sku': _jsonable(row.get('sku')),
+        'shelf_name': _jsonable(row.get('shelf_name')), 'status': status,
+        'occupancy_pct': _jsonable(occupancy_pct),
+        'config_version': _jsonable(row.get('config_version')),
+        'calibration_version': _jsonable(row.get('calibration_version')),
     }
 
 

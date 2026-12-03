@@ -1,5 +1,6 @@
 import unittest
 from contextlib import contextmanager
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 from uuid import UUID
@@ -63,6 +64,15 @@ class VisualEpisodeTests(unittest.TestCase):
         self.assertEqual(args[6].obj['source'], 'roi_state_monitor')
         self.assertEqual(args[6].obj['product_id'], str(P))
         self.assertEqual(len(conn.logs), 1)
+
+    def test_decimal_occupancy_from_postgres_is_json_serializable(self):
+        conn = FakeConnection()
+        visual_episode(conn, row={**ROW, 'occupancy_pct': Decimal('13.0')},
+                       quality='ok', status='low')
+        self.assertEqual(len(conn.inserts), 1)
+        metadata = conn.inserts[0]['args'][6].obj
+        self.assertEqual(metadata['occupancy_pct'], 13)
+        self.assertIsInstance(metadata['occupancy_pct'], int)
 
     def test_low_to_empty_closes_previous_and_opens_critical(self):
         conn = FakeConnection(existing=[{'id': UUID(int=7), 'alert_type': 'stock_low',
