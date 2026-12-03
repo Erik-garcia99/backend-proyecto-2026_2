@@ -12,6 +12,17 @@ ADMIN_ROLES = frozenset({'owner', 'manager', 'rh', 'gerencia'})
 STAFF_ROLES = frozenset({'employee', 'staff'})
 CUSTOMER_ROLES = frozenset({'customer'})
 
+# F-02 (decisión del operador 23/11): crear y aprobar son poderes distintos.
+# Owner/RRHH hacen las dos cosas; gerente y gerencia crean, pero no aprueban.
+USER_CREATOR_ROLES = frozenset({'owner', 'rh', 'manager', 'gerencia'})
+USER_APPROVER_ROLES = frozenset({'owner', 'rh'})
+
+# POS (decisión del operador 23/11): vender no es un rol, es un permiso
+# otorgado por persona. SUDO y owner siempre pueden vender y otorgar;
+# RRHH otorga/revoca pero no vende salvo que también se le otorgue.
+POS_SELLER_ALWAYS_ROLES = frozenset({'owner'})
+POS_SELLER_GRANTOR_ROLES = frozenset({'owner', 'rh'})
+
 ADMIN = 'admin'
 STAFF = 'staff'
 CUSTOMER = 'customer'
@@ -31,6 +42,11 @@ def is_admin(user):
     return is_superuser(user) or role(user) in ADMIN_ROLES
 
 
+def can_edit_map(user):
+    """Distribución del local: RRHH no edita, aunque administre otros módulos."""
+    return is_superuser(user) or role(user) in {'owner', 'manager', 'gerencia'}
+
+
 def is_staff(user):
     """E: empleado/personal sin funciones administrativas."""
     return role(user) in STAFF_ROLES
@@ -39,6 +55,26 @@ def is_staff(user):
 def is_customer(user):
     """C: cliente de la app móvil."""
     return role(user) in CUSTOMER_ROLES
+
+
+def can_create_users(user):
+    """Puede dar de alta personal; SUDO siempre."""
+    return is_superuser(user) or role(user) in USER_CREATOR_ROLES
+
+
+def can_approve_users(user):
+    """Puede aprobar/rechazar cuentas. Gerente y gerencia NO: doble verificación."""
+    return is_superuser(user) or role(user) in USER_APPROVER_ROLES
+
+
+def can_sell_pos_by_role(user):
+    """SUDO y owner venden siempre; los demás necesitan otorgamiento."""
+    return is_superuser(user) or role(user) in POS_SELLER_ALWAYS_ROLES
+
+
+def can_grant_pos_sellers(user):
+    """Puede otorgar/revocar vendedores del POS; RRHH hace la doble verificación."""
+    return is_superuser(user) or role(user) in POS_SELLER_GRANTOR_ROLES
 
 
 def require_actor(user, *allowed):
@@ -67,7 +103,7 @@ def require_branch_actor(connection, branch_id, user, *, admin=False, staff=Fals
                     ((ADMIN, admin), (STAFF, staff), (CUSTOMER, customer)) if flag)
     require_actor(user, *allowed)
     branch = connection.execute(
-        '''SELECT b.id, b.organization_id FROM branch b
+        '''SELECT b.id, b.organization_id, b.name, b.address, b.max_capacity_people, b.occupancy_near_pct FROM branch b
            JOIN organization o ON o.id=b.organization_id
            WHERE b.id=%s AND b.is_active AND o.is_active''',
         (branch_id,)).fetchone()

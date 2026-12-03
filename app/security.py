@@ -56,15 +56,49 @@ def hash_refresh_token(token: str) -> str:
     return token_hash(token)
 
 
-def create_access_token(user_id: str) -> str:
+def create_access_token(user_id: str, session_id=None) -> str:
+    """Access token. Con session_id incluye `sid` para poder revocar la sesión.
+
+    El argumento es opcional para no romper tokens emitidos/creados antes de
+    este cambio (por ejemplo, en pruebas y herramientas de diagnóstico).
+    """
     now = datetime.now(timezone.utc)
     payload = {
         "sub": user_id,
         "iat": now,
         "exp": now + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
     }
+    if session_id is not None:
+        payload["sid"] = str(session_id)
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
 def decode_access_token(token: str) -> dict:
     return jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+
+
+# El desbloqueo del POS es un permiso de corta duración, distinto del access
+# token: la contraseña solo se pide al desbloquear, no en cada venta.
+POS_UNLOCK_MINUTES = 20
+
+
+def create_pos_unlock_token(user_id: str, branch_id: str) -> tuple[str, datetime]:
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(minutes=POS_UNLOCK_MINUTES)
+    payload = {
+        "sub": str(user_id),
+        "branch_id": str(branch_id),
+        "scope": "pos_unlock",
+        "iat": now,
+        "exp": expires_at,
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM), expires_at
+
+
+def decode_pos_unlock_token(token: str, user_id: str, branch_id: str) -> dict:
+    payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    if payload.get('scope') != 'pos_unlock':
+        raise jwt.InvalidTokenError('Token no es de desbloqueo POS')
+    if str(payload.get('sub')) != str(user_id) or str(payload.get('branch_id')) != str(branch_id):
+        raise jwt.InvalidTokenError('Token de otra sesión o sucursal')
+    return payload
