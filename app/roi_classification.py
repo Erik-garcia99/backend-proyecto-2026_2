@@ -350,9 +350,16 @@ def scan_branch_states(get_connection, branch_id: UUID, reader: RoiReader | None
             return 0
         rows = connection.execute(STATE_ROWS_SQL, (branch_id,)).fetchall()
         for row in rows:
-            context = {**_reader_context(row), 'branch_id': str(branch_id), 'roi_id': str(row['roi_id'])}
-            occupancy = (reader or default_reader)(context)
-            classify(connection, row, occupancy, thresholds_from(row))
+            # Una ROI con umbrales inválidos o sin lectura no debe impedir que
+            # se clasifiquen (y se generen alertas para) las demás de la sucursal.
+            try:
+                context = {**_reader_context(row), 'branch_id': str(branch_id),
+                           'roi_id': str(row['roi_id'])}
+                occupancy = (reader or default_reader)(context)
+                classify(connection, row, occupancy, thresholds_from(row))
+            except Exception:
+                log.exception('No se pudo clasificar la ROI %s de la sucursal %s',
+                              row.get('roi_id'), branch_id)
         connection.commit()
     return len(rows)
 

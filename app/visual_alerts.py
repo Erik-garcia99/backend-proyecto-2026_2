@@ -23,7 +23,8 @@ VISUAL_INTERVAL = 5
 ALERT_STALE_SECONDS = 420
 STOCK_TYPES = {'low': 'stock_low', 'empty': 'stock_empty'}
 ACTIVE = ('open', 'acknowledged')
-monitor_health = {'last_success_at': None, 'error': False}
+monitor_health = {'last_success_at': None, 'error': False,
+                  'last_error': None, 'states': 0, 'episodes': 0}
 
 
 def _metadata(row, status, occupancy_pct):
@@ -99,6 +100,8 @@ def scan_visual_states(get_connection, reader=None):
                JOIN branch b ON b.id=s.branch_id AND b.is_active
                JOIN organization o ON o.id=b.organization_id AND o.is_active
                WHERE r.is_active AND s.is_active""").fetchall()
+    monitor_health['last_error'] = None
+    states = episodes = 0
     for branch in branches:
         branch_id = branch['branch_id']
         try:
@@ -106,6 +109,7 @@ def scan_visual_states(get_connection, reader=None):
             with get_connection() as connection:
                 rows = connection.execute(STATE_ROWS_SQL, (branch_id,)).fetchall()
                 for row in rows:
+                    states += 1
                     last = row.get('last_reading_at')
                     age = max(0, int((datetime.now(timezone.utc) - last).total_seconds())) if last else None
                     if row['calibration_status'] != 'calibrated':
@@ -116,12 +120,18 @@ def scan_visual_states(get_connection, reader=None):
                         quality = 'stale'
                     else:
                         quality = 'ok'
-                    visual_episode(connection, row={**row, 'branch_id': branch_id},
-                                   quality=quality, status=row.get('status'))
+                    opened = visual_episode(connection, row={**row, 'branch_id': branch_id},
+                                            quality=quality, status=row.get('status'))
+                    if opened:
+                        episodes += 1
                 connection.commit()
-        except Exception:
-            # Un fallo en una sucursal no debe impedir evaluar las demás.
+        except Exception as exc:
+            # Un fallo en una sucursal no debe impedir evaluar las demás,
+            # pero sí debe ser visible en GET /alerts.
+            monitor_health['last_error'] = f'{branch_id}: {exc}'
             log.exception('No se pudo evaluar el estado visual de la sucursal %s', branch_id)
+    monitor_health['states'] = states
+    monitor_health['episodes'] = episodes
     return len(branches)
 
 
@@ -131,8 +141,9 @@ async def monitor(get_connection, stop, reader=None):
         try:
             await asyncio.to_thread(scan_visual_states, get_connection, reader)
             monitor_health.update(last_success_at=datetime.now(timezone.utc), error=False)
-        except Exception:
+        except Exception as exc:
             monitor_health['error'] = True
+            monitor_health['last_error'] = str(exc)
             log.exception('No se pudo evaluar el estado visual de las repisas para Alertas')
         try:
             await asyncio.wait_for(stop.wait(), VISUAL_INTERVAL)
