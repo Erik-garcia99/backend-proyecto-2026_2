@@ -1,6 +1,7 @@
 import asyncio
+import sqlite3
 import unittest
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
@@ -134,6 +135,43 @@ class OccupancyProfileTests(unittest.TestCase):
 
         rows = profiles._node_rows(FakeConnection(handler), BRANCH)
         self.assertEqual(rows, [self.node_row])
+
+    def test_node_query_executes_against_schema_columns_and_filters_registration(self):
+        # Subconjunto del esquema vigente: esp32_node no tiene esp_id/is_active.
+        # Ejecutar SQL real detecta columnas inválidas que los mocks no validan.
+        with closing(sqlite3.connect(':memory:')) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.executescript('''
+                CREATE TABLE shelf (
+                    branch_id TEXT, camera_node_id TEXT, is_active BOOLEAN);
+                CREATE TABLE esp32_node (
+                    id TEXT, gateway_id TEXT, node_code TEXT,
+                    registration_status TEXT);
+                CREATE TABLE gateway (
+                    id TEXT, rpi_identifier TEXT, is_active BOOLEAN);
+            ''')
+            connection.execute('INSERT INTO gateway VALUES (?, ?, ?)',
+                               ('gateway-1', 'rpi-1', True))
+            connection.execute('INSERT INTO esp32_node VALUES (?, ?, ?, ?)',
+                               (str(NODE), 'gateway-1', 'CAM-1', 'registered'))
+            connection.execute('INSERT INTO shelf VALUES (?, ?, ?)',
+                               (str(BRANCH), str(NODE), True))
+
+            def execute(sql, params):
+                return connection.execute(sql.replace('%s', '?'),
+                                          tuple(str(value) for value in params))
+
+            adapter = FakeConnection(execute)
+            self.assertEqual(
+                [dict(row) for row in profiles._node_rows(adapter, BRANCH)],
+                [{'node_id': str(NODE), 'rpi_identifier': 'rpi-1'}])
+            for code, status in ((None, 'registered'), ('CAM-1', 'pending'),
+                                 ('CAM-1', 'unregistered')):
+                with self.subTest(code=code, status=status):
+                    connection.execute(
+                        'UPDATE esp32_node SET node_code=?, registration_status=?',
+                        (code, status))
+                    self.assertEqual(profiles._node_rows(adapter, BRANCH), [])
 
     def test_post_profile_rejects_unknown(self):
         client = self.client(lambda settings, branch_id: occupancy(50))

@@ -76,7 +76,8 @@ def _node_rows(connection, branch_id):
              FROM shelf s
              JOIN esp32_node n ON n.id=s.camera_node_id
              LEFT JOIN gateway g ON g.id=n.gateway_id AND g.is_active
-            WHERE s.branch_id=%s AND s.is_active AND n.is_active
+            WHERE s.branch_id=%s AND s.is_active
+              AND n.node_code IS NOT NULL AND n.registration_status='registered'
             ORDER BY n.id''', (branch_id,)).fetchall()
 
 
