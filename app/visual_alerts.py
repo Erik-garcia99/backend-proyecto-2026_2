@@ -16,6 +16,11 @@ from .roi_classification import STATE_ROWS_SQL, scan_branch_states
 
 log = logging.getLogger(__name__)
 VISUAL_INTERVAL = 5
+# Fase 7B: la cámara publica roi_occ cada 15 s / 2 min / 5 min según aforo.
+# El antiguo límite de 60 s marcaba `stale` entre publicaciones y bloqueaba
+# abrir Y cerrar episodios. Esta tolerancia cubre el perfil más lento (5 min)
+# más margen, sigue rechazando datos muy antiguos y nunca inventa un "agotado".
+ALERT_STALE_SECONDS = 420
 STOCK_TYPES = {'low': 'stock_low', 'empty': 'stock_empty'}
 ACTIVE = ('open', 'acknowledged')
 monitor_health = {'last_success_at': None, 'error': False}
@@ -104,7 +109,7 @@ def scan_visual_states(get_connection, reader=None):
                     quality = 'not_calibrated'
                 elif age is None:
                     quality = 'no_data'
-                elif age >= 60:
+                elif age >= ALERT_STALE_SECONDS:
                     quality = 'stale'
                 else:
                     quality = 'ok'

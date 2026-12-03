@@ -122,6 +122,37 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(len(conn.inserts), 1)
         self.assertEqual(conn.inserts[0]['args'][1], 'stock_low')
 
+    def test_scan_opens_alert_when_profile_is_slow_but_reading_is_recent(self):
+        class ScanConnection(FakeConnection):
+            def execute(self, sql, args=()):
+                if 'SELECT DISTINCT s.branch_id' in sql:
+                    result = Mock()
+                    result.fetchall.return_value = [{'branch_id': B}]
+                    return result
+                if 'FROM roi r' in sql:
+                    result = Mock()
+                    result.fetchall.return_value = [{**ROW,
+                        'last_reading_at': datetime.now(timezone.utc) - timedelta(seconds=120),
+                        'calibration_status': 'calibrated', 'status': 'low'}]
+                    return result
+                return super().execute(sql, args)
+
+        captured = []
+
+        @contextmanager
+        def connect():
+            conn = ScanConnection()
+            captured.append(conn)
+            yield conn
+
+        with patch('app.visual_alerts.scan_branch_states'):
+            scan_visual_states(connect)
+        # La primera conexión solo consulta sucursales; la segunda clasifica
+        # y escribe el episodio.
+        writes = captured[-1]
+        self.assertEqual(len(writes.inserts), 1)
+        self.assertEqual(writes.inserts[0]['args'][1], 'stock_low')
+
 
 if __name__ == '__main__':
     unittest.main()

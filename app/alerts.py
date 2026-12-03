@@ -40,6 +40,28 @@ def staff_branch(connection, branch_id, user):
     raise HTTPException(403, 'No tienes permisos sobre esta sucursal')
 
 
+def stock_alerts_enabled(connection, user):
+    """Toggle 'Stock bajo' de Ajustes → Notificaciones; por defecto activo.
+
+    Las preferencias son individuales: un empleado que las desactiva deja de
+    ver `stock_low`/`stock_empty` en su bandeja; el productor sigue creando
+    los episodios para los demás usuarios de la sucursal.
+    """
+    try:
+        row = connection.execute(
+            'SELECT low_stock FROM user_preference WHERE user_id=%s',
+            (user['id'],)).fetchone()
+    except Exception:
+        # Si la migración de preferencias aún no está aplicada, la bandeja no
+        # debe romperse: se muestran las alertas y se registra el aviso.
+        rollback = getattr(connection, 'rollback', None)
+        if rollback:
+            rollback()
+        log.warning('No se pudo leer la preferencia low_stock; se muestran alertas')
+        return True
+    return bool(row['low_stock']) if row else True
+
+
 def heartbeat_condition(last_heartbeat, now):
     """None = fuente desconocida; no genera ni recupera un episodio."""
     if last_heartbeat is None or last_heartbeat > now:
@@ -179,6 +201,8 @@ def create_router(current_user, get_connection):
                 args.append(value)
         with get_connection() as connection:
             staff_branch(connection, branch_id, user)
+            if not stock_alerts_enabled(connection, user):
+                clauses.append("alert_type NOT IN ('stock_low','stock_empty')")
             rows = connection.execute(
                 f"""SELECT * FROM alert WHERE {' AND '.join(clauses)}
                     ORDER BY triggered_at DESC,id DESC LIMIT %s OFFSET %s""",

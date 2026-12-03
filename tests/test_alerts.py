@@ -59,6 +59,18 @@ class AlertsApiTest(unittest.TestCase):
         self.assertEqual(data['sources']['environment'], 'not_connected')
         self.assertIn('monitor', data)
 
+    def test_low_stock_preference_hides_stock_alerts_for_that_user(self):
+        self.connection.row = {'low_stock': False}
+        response = self.client.get(self.path)
+        self.assertEqual(response.status_code, 200)
+        sql = self.connection.calls[-1][0]
+        self.assertIn("NOT IN ('stock_low','stock_empty')", sql)
+
+    def test_stock_alerts_visible_by_default(self):
+        self.client.get(self.path)
+        self.assertFalse(any("NOT IN ('stock_low'" in sql
+                             for sql, _ in self.connection.calls))
+
     def test_customer_denied_even_with_legacy_branch(self):
         for role in ('customer', 'cliente', 'cashier', 'unknown'):
             self.user['role'] = role
