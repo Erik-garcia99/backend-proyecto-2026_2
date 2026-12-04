@@ -24,14 +24,9 @@ class ProductLink(BaseModel):
 
 
 PRODUCT_COLUMNS = '''
-    SELECT p.id, p.sku, p.name, p.is_active,
-           CASE WHEN spec.config_version > 0 AND spec.width_mm IS NOT NULL
-                     AND spec.height_mm IS NOT NULL AND spec.depth_mm IS NOT NULL
-                     AND spec.usual_orientation IS NOT NULL
-                THEN TRUE ELSE FALSE END AS physical_configured
+    SELECT p.id, p.sku, p.name, p.is_active
       FROM shelf_product sp
       JOIN product p ON p.id=sp.product_id
-      LEFT JOIN product_physical_spec spec ON spec.product_id=p.id
 '''
 
 
@@ -47,8 +42,7 @@ def _product(row):
     # Un producto dado de baja sigue visible en staff como "Inactivo": así se
     # puede retirar de la repisa en vez de desaparecer en silencio.
     return {'id': str(row['id']), 'sku': row['sku'], 'name': row['name'],
-            'active': bool(row.get('is_active', True)),
-            'physicalConfigured': bool(row['physical_configured'])}
+            'active': bool(row.get('is_active', True))}
 
 
 def create_router(current_user, get_connection):

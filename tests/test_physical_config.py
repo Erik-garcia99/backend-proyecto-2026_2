@@ -7,13 +7,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from app.physical_config import ProductSpec, RoiConfig, create_router
+from app.physical_config import RoiConfig, create_router
 
 B = UUID('11111111-1111-4111-8111-111111111111')
 P = UUID('22222222-2222-4222-8222-222222222222')
 R = UUID('33333333-3333-4333-8333-333333333333')
 O = UUID('44444444-4444-4444-8444-444444444444')
-SPEC = dict(base_version=0, width_mm=60, height_mm=120, depth_mm=60, usual_orientation='upright')
 CONFIG = dict(base_version=0, expected_product_id=str(P), visual_capacity_units=6, threshold_empty_pct=5,
               threshold_low_pct=25, threshold_medium_pct=60, confirm_samples=3,
               virtual_slots_enabled=False, slots_rows=None, slots_cols=None)
@@ -21,19 +20,8 @@ CONFIG = dict(base_version=0, expected_product_id=str(P), visual_capacity_units=
 
 class ValidationTests(unittest.TestCase):
     def test_valid_configs(self):
-        ProductSpec(**SPEC)
         RoiConfig(**CONFIG)
         RoiConfig(**{**CONFIG, 'virtual_slots_enabled': True, 'slots_rows': 2, 'slots_cols': 3})
-
-    def test_invalid_dimensions(self):
-        for value in (0, -1, float('nan'), float('inf'), True, '30', 100001):
-            with self.subTest(value=value), self.assertRaises(ValidationError):
-                ProductSpec(**{**SPEC, 'width_mm': value})
-
-    def test_invalid_orientation_and_extra_fields(self):
-        for change in ({'usual_orientation': 'upside_down'}, {'geometry': [1, 2]}):
-            with self.assertRaises(ValidationError):
-                ProductSpec(**{**SPEC, **change})
 
     def test_threshold_order_and_bounds(self):
         for patch in ({'threshold_low_pct': 5}, {'threshold_medium_pct': 25},
@@ -54,7 +42,6 @@ class ValidationTests(unittest.TestCase):
 class FakeConnection:
     def __init__(self):
         self.calls = []
-        self.spec = None
         self.product = {'id': P, 'sku': 'SKU', 'name': 'Producto'}
         self.roi = {'id': R, 'product_id': P, 'name': 'Zona', 'shelf_name': 'Estante',
                     'physical_config_version': 0, **{k: v for k, v in CONFIG.items()
@@ -68,11 +55,6 @@ class FakeConnection:
             row = {'id': B, 'organization_id': O}
         elif 'SELECT id,sku,name FROM product' in sql:
             row = self.product
-        elif 'SELECT * FROM product_physical_spec' in sql:
-            row = self.spec
-        elif 'INSERT INTO product_physical_spec' in sql:
-            row = {k: v for k, v in SPEC.items() if k != 'base_version'}
-            row['config_version'] = 1
         elif 'SELECT r.*' in sql:
             row = self.roi
             rows = [row] if row else []
@@ -100,30 +82,12 @@ class ApiTests(unittest.TestCase):
         app = FastAPI()
         app.include_router(create_router(lambda: self.user, connect))
         self.client = TestClient(app)
-        self.spec_path = f'/branches/{B}/products/{P}/physical-spec'
         self.roi_path = f'/branches/{B}/rois/{R}/physical-config'
         self.list_path = f'/branches/{B}/products/{P}/roi-configs'
 
-    def test_unconfigured_dimensions_do_not_become_default_measurements(self):
-        response = self.client.get(self.spec_path)
-        self.assertEqual(response.status_code, 200)
-        self.assertIsNone(response.json()['spec']['width_mm'])
-        self.assertEqual(response.json()['spec']['version'], 0)
-        self.assertEqual(response.headers['cache-control'], 'no-store')
-
-    def test_spec_save_is_versioned_and_audited(self):
-        response = self.client.put(self.spec_path, json=SPEC)
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()['spec']['version'], 1)
-        self.assertEqual(response.json()['application_status'], 'not_integrated')
-        self.assertTrue(self.conn.committed)
-        self.assertTrue(any('INSERT INTO system_log' in sql for sql, _ in self.conn.calls))
-
-    def test_spec_conflict_does_not_write(self):
-        self.conn.spec = {'config_version': 1}
-        self.assertEqual(self.client.put(self.spec_path, json=SPEC).status_code, 409)
-        self.assertFalse(self.conn.committed)
-        self.assertFalse(any('INSERT INTO' in sql for sql, _ in self.conn.calls))
+    def test_product_dimensions_endpoint_is_gone(self):
+        self.assertEqual(self.client.get(
+            f'/branches/{B}/products/{P}/physical-spec').status_code, 404)
 
     def test_roi_save_never_touches_geometry_calibration_or_shelf_version(self):
         response = self.client.put(self.roi_path, json=CONFIG)
@@ -160,20 +124,19 @@ class ApiTests(unittest.TestCase):
 
     def test_inactive_or_foreign_product_not_found(self):
         self.conn.product = None
-        self.assertEqual(self.client.get(self.spec_path).status_code, 404)
         self.assertEqual(self.client.get(self.list_path).status_code, 404)
 
     def test_permissions_for_all_routes(self):
         for role in ('customer', 'employee', 'staff', 'unknown'):
             self.user['role'] = role
-            for method, path, body in [('get', self.spec_path, None), ('get', self.list_path, None),
-                                       ('put', self.spec_path, SPEC), ('put', self.roi_path, CONFIG)]:
+            for method, path, body in [('get', self.list_path, None),
+                                       ('put', self.roi_path, CONFIG)]:
                 response = getattr(self.client, method)(path, **({'json': body} if body else {}))
                 self.assertEqual(response.status_code, 403, (role, path))
 
     def test_cross_branch_and_organization_rejected(self):
         self.user['branch_id'] = R
-        self.assertEqual(self.client.get(self.spec_path).status_code, 403)
+        self.assertEqual(self.client.get(self.list_path).status_code, 403)
         self.user.update(role='owner', organization_id=R)
         self.assertEqual(self.client.put(self.roi_path, json=CONFIG).status_code, 403)
 

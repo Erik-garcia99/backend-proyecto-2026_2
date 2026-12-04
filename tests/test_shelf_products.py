@@ -65,17 +65,19 @@ class ShelfProductsTests(unittest.TestCase):
         self.assertEqual(response.json()['id'], str(SHELF))
         self.assertIsNone(response.json()['cameraNodeId'])
 
-    def test_products_report_physical_configuration(self):
-        rows = [{'id': PRODUCT, 'sku': 'SKU-1', 'name': 'Leche', 'physical_configured': True}]
+    def test_products_do_not_require_physical_configuration(self):
+        rows = [{'id': PRODUCT, 'sku': 'SKU-1', 'name': 'Leche', 'is_active': True}]
         def handler(sql, params):
             if 'FROM shelf ' in sql:
                 return result(row={'id': SHELF})
+            self.assertNotIn('product_physical_spec', sql)
+            self.assertNotIn('physical_configured', sql)
             return result(rows=rows)
 
         connection = FakeConnection(handler)
         response = self.client(connection).get(f'/branches/{BRANCH}/shelves/{SHELF}/products')
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertTrue(response.json()[0]['physicalConfigured'])
+        self.assertNotIn('physicalConfigured', response.json()[0])
 
     def test_read_shelf_includes_lights_and_their_products(self):
         def handler(sql, params):
@@ -101,8 +103,7 @@ class ShelfProductsTests(unittest.TestCase):
                          [{'id': str(PRODUCT), 'name': 'Leche', 'sku': 'SKU-1'}])
 
     def test_products_report_inactive_instead_of_hiding_them(self):
-        rows = [{'id': PRODUCT, 'sku': 'SKU-1', 'name': 'Leche',
-                 'is_active': False, 'physical_configured': True}]
+        rows = [{'id': PRODUCT, 'sku': 'SKU-1', 'name': 'Leche', 'is_active': False}]
         def handler(sql, params):
             if 'FROM shelf ' in sql:
                 return result(row={'id': SHELF})
@@ -191,25 +192,26 @@ class ShelfProductsTests(unittest.TestCase):
 
 
 class CameraGateTests(unittest.TestCase):
-    def test_unconfigured_product_blocks_camera_link(self):
+    def test_product_without_dimensions_allows_camera_link(self):
         rows = [{'name': 'Leche', 'sku': 'SKU-1', 'ready': False}]
-        connection = FakeConnection(lambda sql, params: result(rows=rows))
-        with self.assertRaises(HTTPException) as raised:
-            devices.require_configured_shelf_products(connection, BRANCH, SHELF)
-        self.assertEqual(raised.exception.status_code, 409)
-        self.assertIn('Leche', raised.exception.detail)
+        def handler(sql, params):
+            self.assertNotIn('product_physical_spec', sql)
+            self.assertNotIn('width_mm', sql)
+            return result(rows=rows)
+        connection = FakeConnection(handler)
+        devices.require_shelf_products(connection, BRANCH, SHELF)
 
     def test_shelf_without_products_blocks_camera_link(self):
         connection = FakeConnection(lambda sql, params: result(rows=[]))
         with self.assertRaises(HTTPException) as raised:
-            devices.require_configured_shelf_products(connection, BRANCH, SHELF)
+            devices.require_shelf_products(connection, BRANCH, SHELF)
         self.assertEqual(raised.exception.status_code, 409)
         self.assertIn('no tiene productos', raised.exception.detail)
 
     def test_configured_product_allows_camera_link(self):
         rows = [{'name': 'Leche', 'sku': 'SKU-1', 'ready': True}]
         connection = FakeConnection(lambda sql, params: result(rows=rows))
-        devices.require_configured_shelf_products(connection, BRANCH, SHELF)
+        devices.require_shelf_products(connection, BRANCH, SHELF)
 
 
 if __name__ == '__main__':
