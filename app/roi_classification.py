@@ -28,6 +28,10 @@ STALE_SECONDS = 60
 HYSTERESIS_PCT = 2
 JUMP_LIMIT_PCT = 40
 JUMP_REPEAT_PCT = 5
+# Fase 7B: una caída franca de la mediana (p. ej. 100 % -> 75 %) confirma en
+# una sola lectura. Evita esperar `confirm_samples` publicaciones completas
+# (6 min en perfil normal, 15 min en bajo) para avisar de falta de stock.
+STRONG_DROP_PCT = 20
 
 
 def customer_availability(roi_status: str | None) -> tuple[str, str]:
@@ -122,6 +126,10 @@ def classify_step(pct: float, thresholds: Thresholds, state: dict, *,
     pending = state.get('pending_status')
     samples = int(state.get('pending_samples') or 0)
     changed = state.get('last_changed_at')
+    # Caída franca hacia una banda peor: se confirma ya, sin esperar N muestras.
+    sudden_drop = (not discarded and last_pct is not None
+                   and pct <= last_pct - STRONG_DROP_PCT
+                   and STATUS_RANK.get(candidate, 3) < STATUS_RANK.get(status, 3))
     if candidate == status:
         pending, samples = None, 0
     else:
@@ -130,7 +138,7 @@ def classify_step(pct: float, thresholds: Thresholds, state: dict, *,
         else:
             pending, samples = candidate, 1
         # La primera muestra también confirma cuando confirm_samples=1.
-        if samples >= thresholds.confirm_samples:
+        if samples >= thresholds.confirm_samples or sudden_drop:
             status, pending, samples, changed = candidate, None, 0, now
 
     result = {'status': status, 'candidate_status': candidate,
@@ -199,7 +207,7 @@ def classify(connection, row: dict, occupancy: RoiOccupancyResponse, thresholds:
     roi_id = row['roi_id']
     state = connection.execute('SELECT * FROM roi_state WHERE roi_id=%s', (roi_id,)).fetchone() or {}
     recent = connection.execute(
-        'SELECT occupancy_pct,is_discarded FROM roi_reading WHERE roi_id=%s ORDER BY id DESC LIMIT 2',
+        'SELECT occupancy_pct,is_discarded FROM roi_reading WHERE roi_id=%s ORDER BY id DESC LIMIT 20',
         (roi_id,)).fetchall()
     last_pct = next((r['occupancy_pct'] for r in recent if not r['is_discarded']), None)
     last_discarded = recent[0]['occupancy_pct'] if recent and recent[0]['is_discarded'] else None
@@ -342,9 +350,16 @@ def scan_branch_states(get_connection, branch_id: UUID, reader: RoiReader | None
             return 0
         rows = connection.execute(STATE_ROWS_SQL, (branch_id,)).fetchall()
         for row in rows:
-            context = {**_reader_context(row), 'branch_id': str(branch_id), 'roi_id': str(row['roi_id'])}
-            occupancy = (reader or default_reader)(context)
-            classify(connection, row, occupancy, thresholds_from(row))
+            # Una ROI con umbrales inválidos o sin lectura no debe impedir que
+            # se clasifiquen (y se generen alertas para) las demás de la sucursal.
+            try:
+                context = {**_reader_context(row), 'branch_id': str(branch_id),
+                           'roi_id': str(row['roi_id'])}
+                occupancy = (reader or default_reader)(context)
+                classify(connection, row, occupancy, thresholds_from(row))
+            except Exception:
+                log.exception('No se pudo clasificar la ROI %s de la sucursal %s',
+                              row.get('roi_id'), branch_id)
         connection.commit()
     return len(rows)
 

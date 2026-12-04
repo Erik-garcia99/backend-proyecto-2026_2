@@ -9,6 +9,8 @@ no crea otra bandeja ni modifica inventario lógico (F-21, C-17).
 import asyncio
 import logging
 from datetime import datetime, timezone
+from decimal import Decimal
+from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
@@ -16,19 +18,34 @@ from .roi_classification import STATE_ROWS_SQL, scan_branch_states
 
 log = logging.getLogger(__name__)
 VISUAL_INTERVAL = 5
+# Fase 7B: la cámara publica roi_occ cada 15 s / 2 min / 5 min según aforo.
+# El antiguo límite de 60 s marcaba `stale` entre publicaciones y bloqueaba
+# abrir Y cerrar episodios. Esta tolerancia cubre el perfil más lento (5 min)
+# más margen, sigue rechazando datos muy antiguos y nunca inventa un "agotado".
+ALERT_STALE_SECONDS = 420
 STOCK_TYPES = {'low': 'stock_low', 'empty': 'stock_empty'}
 ACTIVE = ('open', 'acknowledged')
-monitor_health = {'last_success_at': None, 'error': False}
+monitor_health = {'last_success_at': None, 'error': False,
+                  'last_error': None, 'states': 0, 'episodes': 0}
+
+
+def _jsonable(value):
+    """PostgreSQL devuelve numeric como Decimal; jsonb no lo serializa."""
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, UUID):
+        return str(value)
+    return value
 
 
 def _metadata(row, status, occupancy_pct):
     return {
         'source': 'roi_state_monitor', 'roi_id': str(row['roi_id']),
-        'product_id': str(row['product_id']), 'sku': row.get('sku'),
-        'shelf_name': row.get('shelf_name'), 'status': status,
-        'occupancy_pct': occupancy_pct,
-        'config_version': row.get('config_version'),
-        'calibration_version': row.get('calibration_version'),
+        'product_id': str(row['product_id']), 'sku': _jsonable(row.get('sku')),
+        'shelf_name': _jsonable(row.get('shelf_name')), 'status': status,
+        'occupancy_pct': _jsonable(occupancy_pct),
+        'config_version': _jsonable(row.get('config_version')),
+        'calibration_version': _jsonable(row.get('calibration_version')),
     }
 
 
@@ -67,9 +84,9 @@ def visual_episode(connection, *, row, quality, status):
 
     severity = 'critical' if desired == 'stock_empty' else 'warning'
     label = 'Agotado' if desired == 'stock_empty' else 'Bajo'
-    message = (f"Repisa {row.get('shelf_name') or 'sin nombre'}: producto "
+    message = (f"{row.get('shelf_name') or 'Repisa sin nombre'}: producto "
                f"{row.get('sku') or 'sin SKU'} en estado {label} con "
-               f"{row.get('occupancy_pct')}% de ocupación visual.")
+               f"{_jsonable(row.get('occupancy_pct'))}% de ocupación visual.")
     inserted = connection.execute(
         """INSERT INTO alert(branch_id,alert_type,severity,node_id,gateway_id,message,
              metadata,dedupe_key) VALUES(%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
@@ -94,6 +111,8 @@ def scan_visual_states(get_connection, reader=None):
                JOIN branch b ON b.id=s.branch_id AND b.is_active
                JOIN organization o ON o.id=b.organization_id AND o.is_active
                WHERE r.is_active AND s.is_active""").fetchall()
+    monitor_health['last_error'] = None
+    states = episodes = 0
     for branch in branches:
         branch_id = branch['branch_id']
         try:
@@ -101,22 +120,34 @@ def scan_visual_states(get_connection, reader=None):
             with get_connection() as connection:
                 rows = connection.execute(STATE_ROWS_SQL, (branch_id,)).fetchall()
                 for row in rows:
+                    states += 1
                     last = row.get('last_reading_at')
                     age = max(0, int((datetime.now(timezone.utc) - last).total_seconds())) if last else None
                     if row['calibration_status'] != 'calibrated':
                         quality = 'not_calibrated'
+                    elif row.get('status') == 'unknown':
+                        # Un frame inválido / dato vencido puso el estado en
+                        # `unknown` sin borrar `last_reading_at`: NO es una
+                        # recuperación y no debe cerrar el episodio abierto.
+                        quality = 'no_data'
                     elif age is None:
                         quality = 'no_data'
-                    elif age >= 60:
+                    elif age >= ALERT_STALE_SECONDS:
                         quality = 'stale'
                     else:
                         quality = 'ok'
-                    visual_episode(connection, row={**row, 'branch_id': branch_id},
-                                   quality=quality, status=row.get('status'))
+                    opened = visual_episode(connection, row={**row, 'branch_id': branch_id},
+                                            quality=quality, status=row.get('status'))
+                    if opened:
+                        episodes += 1
                 connection.commit()
-        except Exception:
-            # Un fallo en una sucursal no debe impedir evaluar las demás.
+        except Exception as exc:
+            # Un fallo en una sucursal no debe impedir evaluar las demás,
+            # pero sí debe ser visible en GET /alerts.
+            monitor_health['last_error'] = f'{branch_id}: {exc}'
             log.exception('No se pudo evaluar el estado visual de la sucursal %s', branch_id)
+    monitor_health['states'] = states
+    monitor_health['episodes'] = episodes
     return len(branches)
 
 
@@ -126,8 +157,9 @@ async def monitor(get_connection, stop, reader=None):
         try:
             await asyncio.to_thread(scan_visual_states, get_connection, reader)
             monitor_health.update(last_success_at=datetime.now(timezone.utc), error=False)
-        except Exception:
+        except Exception as exc:
             monitor_health['error'] = True
+            monitor_health['last_error'] = str(exc)
             log.exception('No se pudo evaluar el estado visual de las repisas para Alertas')
         try:
             await asyncio.wait_for(stop.wait(), VISUAL_INTERVAL)

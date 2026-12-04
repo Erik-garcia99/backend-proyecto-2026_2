@@ -31,6 +31,24 @@ def occupancy(pct=None, *, status='ok', cam_moved=False, age=0):
 
 
 class PureClassificationTests(unittest.TestCase):
+    def test_strong_drop_confirms_stock_alert_in_one_reading(self):
+        # 100 % -> 75 %: salto de 25 puntos (>=20) y por debajo del filtro de 40.
+        thresholds = Thresholds(10, 80, 90, 3, 1, 1)
+        state = {'status': 'adequate', 'pending_status': None,
+                 'pending_samples': 0, 'last_changed_at': NOW}
+        result = classify_step(75, thresholds, state, last_pct=100, now=NOW)
+        self.assertEqual(result['status'], 'low')
+        self.assertIsNone(result['pending_status'])
+        self.assertEqual(result['pending_samples'], 0)
+        self.assertEqual(result['last_changed_at'], NOW)
+
+    def test_isolated_giant_jump_is_still_discarded(self):
+        thresholds = Thresholds(10, 30, 60, 3, 1, 1)
+        result = classify_step(5, thresholds, {'status': 'adequate'},
+                               last_pct=100, now=NOW)
+        self.assertTrue(result['discarded'])
+        self.assertEqual(result['status'], 'adequate')
+
     def test_inclusive_non_overlapping_bands(self):
         for pct, expected in ((0, 'empty'), (5, 'empty'), (6, 'low'), (25, 'low'),
                               (26, 'medium'), (60, 'medium'), (61, 'adequate')):
