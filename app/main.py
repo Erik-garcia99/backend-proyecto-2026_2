@@ -19,6 +19,8 @@ from .branches import (create_router as branches_router, evaluate_branch_schedul
 from .people import create_router as people_router
 from .roi_classification import (create_router as roi_classification_router,
                                  customer_availability as map_customer_availability)
+from .occupancy_profile import (create_router as occupancy_profile_router,
+                                 monitor as occupancy_profile_monitor)
 from .alerts import create_router as alerts_router, monitor as alerts_monitor
 from .visual_alerts import monitor as visual_alerts_monitor
 from .calibrations import CalibrationError, create_router as calibrations_router
@@ -62,13 +64,18 @@ async def lifespan(_):
         stop_visual = asyncio.Event()
         visual_task = asyncio.create_task(
             visual_alerts_monitor(db.get_connection, stop_visual))
+        stop_profile = asyncio.Event()
+        profile_task = asyncio.create_task(occupancy_profile_monitor(
+            db.get_connection, gateway_hub, stop_profile))
         try:
             yield
         finally:
             stop_alerts.set()
             stop_visual.set()
+            stop_profile.set()
             await alerts_task
             await visual_task
+            await profile_task
     finally:
         await close_discoveries()
         await gateway_hub.close()
@@ -459,6 +466,7 @@ app.include_router(devices_router(current_user, db.get_connection, gateway_hub))
 app.include_router(guide_router(current_user, db.get_connection, gateway_hub))
 app.include_router(guide_gateway_router(db.get_connection))
 app.include_router(rois_router(current_user, db.get_connection, gateway_hub))
+app.include_router(occupancy_profile_router(current_user, db.get_connection, gateway_hub))
 app.include_router(calibrations_router(current_user, db.get_connection, gateway_hub))
 app.include_router(telemetry_router(current_user, db.get_connection))
 app.include_router(shelf_products_router(current_user, db.get_connection))

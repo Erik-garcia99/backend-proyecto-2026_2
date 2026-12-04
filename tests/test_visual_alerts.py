@@ -1,5 +1,6 @@
 import unittest
 from contextlib import contextmanager
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 from uuid import UUID
@@ -64,6 +65,15 @@ class VisualEpisodeTests(unittest.TestCase):
         self.assertEqual(args[6].obj['product_id'], str(P))
         self.assertEqual(len(conn.logs), 1)
 
+    def test_decimal_occupancy_from_postgres_is_json_serializable(self):
+        conn = FakeConnection()
+        visual_episode(conn, row={**ROW, 'occupancy_pct': Decimal('13.0')},
+                       quality='ok', status='low')
+        self.assertEqual(len(conn.inserts), 1)
+        metadata = conn.inserts[0]['args'][6].obj
+        self.assertEqual(metadata['occupancy_pct'], 13)
+        self.assertIsInstance(metadata['occupancy_pct'], int)
+
     def test_low_to_empty_closes_previous_and_opens_critical(self):
         conn = FakeConnection(existing=[{'id': UUID(int=7), 'alert_type': 'stock_low',
                                          'status': 'open'}])
@@ -122,6 +132,33 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(len(conn.inserts), 1)
         self.assertEqual(conn.inserts[0]['args'][1], 'stock_low')
 
+    def test_unknown_status_with_fresh_timestamp_does_not_close_episode(self):
+        class ScanConnection(FakeConnection):
+            def execute(self, sql, args=()):
+                if 'SELECT DISTINCT s.branch_id' in sql:
+                    result = Mock()
+                    result.fetchall.return_value = [{'branch_id': B}]
+                    return result
+                if 'FROM roi r' in sql:
+                    result = Mock()
+                    result.fetchall.return_value = [{**ROW, 'last_reading_at': NOW,
+                                                     'calibration_status': 'calibrated',
+                                                     'status': 'unknown'}]
+                    return result
+                return super().execute(sql, args)
+
+        conn = ScanConnection(existing=[{'id': UUID(int=7), 'alert_type': 'stock_empty',
+                                         'status': 'open'}])
+
+        @contextmanager
+        def connect():
+            yield conn
+
+        with patch('app.visual_alerts.scan_branch_states'):
+            scan_visual_states(connect)
+        self.assertEqual(len(conn.resolved), 0)
+        self.assertEqual(len(conn.inserts), 0)
+
     def test_only_active_branches_and_organizations_are_scanned(self):
         class CaptureConnection(FakeConnection):
             def __init__(self):
@@ -145,6 +182,37 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(scan_visual_states(connect), 0)
         self.assertIn('b.is_active', connection.branch_sql)
         self.assertIn('o.is_active', connection.branch_sql)
+
+    def test_scan_opens_alert_when_profile_is_slow_but_reading_is_recent(self):
+        class ScanConnection(FakeConnection):
+            def execute(self, sql, args=()):
+                if 'SELECT DISTINCT s.branch_id' in sql:
+                    result = Mock()
+                    result.fetchall.return_value = [{'branch_id': B}]
+                    return result
+                if 'FROM roi r' in sql:
+                    result = Mock()
+                    result.fetchall.return_value = [{**ROW,
+                        'last_reading_at': datetime.now(timezone.utc) - timedelta(seconds=120),
+                        'calibration_status': 'calibrated', 'status': 'low'}]
+                    return result
+                return super().execute(sql, args)
+
+        captured = []
+
+        @contextmanager
+        def connect():
+            conn = ScanConnection()
+            captured.append(conn)
+            yield conn
+
+        with patch('app.visual_alerts.scan_branch_states'):
+            scan_visual_states(connect)
+        # La primera conexión solo consulta sucursales; la segunda clasifica
+        # y escribe el episodio.
+        writes = captured[-1]
+        self.assertEqual(len(writes.inserts), 1)
+        self.assertEqual(writes.inserts[0]['args'][1], 'stock_low')
 
 
 if __name__ == '__main__':
