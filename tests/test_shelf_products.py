@@ -80,6 +80,7 @@ class ShelfProductsTests(unittest.TestCase):
         self.assertNotIn('physicalConfigured', response.json()[0])
 
     def test_read_shelf_includes_lights_and_their_products(self):
+        current_active = True
         def handler(sql, params):
             if 'FROM shelf s' in sql:
                 return result(row={'id': SHELF, 'name': 'Repisa A', 'location_label': 'Pasillo 1',
@@ -89,18 +90,22 @@ class ShelfProductsTests(unittest.TestCase):
             if 'FROM led_guide_point' in sql:
                 return result(rows=[{'id': LIGHT, 'name': 'Luz 1', 'led_index': 0, 'node_id': NODE}])
             if 'FROM guide_product_light' in sql:
+                self.assertNotIn('AND p.is_active', sql)
                 return result(rows=[{'guide_point_id': LIGHT, 'id': PRODUCT,
-                                     'name': 'Leche', 'sku': 'SKU-1'}])
+                                     'name': 'Leche', 'sku': 'SKU-1', 'is_active': current_active}])
             raise AssertionError(sql)
 
-        response = self.client(FakeConnection(handler)).get(
-            f'/branches/{BRANCH}/shelves/{SHELF}')
-        self.assertEqual(response.status_code, 200, response.text)
-        body = response.json()
-        self.assertIsNone(body['cameraName'])
-        self.assertEqual(body['lights'][0]['channel'], 0)
-        self.assertEqual(body['lights'][0]['products'],
-                         [{'id': str(PRODUCT), 'name': 'Leche', 'sku': 'SKU-1'}])
+        for current_active in (True, False):
+            with self.subTest(active=current_active):
+                response = self.client(FakeConnection(handler)).get(
+                    f'/branches/{BRANCH}/shelves/{SHELF}')
+                self.assertEqual(response.status_code, 200, response.text)
+                body = response.json()
+                self.assertIsNone(body['cameraName'])
+                self.assertEqual(body['lights'][0]['channel'], 0)
+                self.assertEqual(body['lights'][0]['products'],
+                                 [{'id': str(PRODUCT), 'name': 'Leche', 'sku': 'SKU-1',
+                                   'active': current_active}])
 
     def test_products_report_inactive_instead_of_hiding_them(self):
         rows = [{'id': PRODUCT, 'sku': 'SKU-1', 'name': 'Leche', 'is_active': False}]

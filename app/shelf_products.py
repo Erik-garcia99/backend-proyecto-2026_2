@@ -86,17 +86,18 @@ def create_router(current_user, get_connection):
                 '''SELECT id, name, led_index, node_id FROM led_guide_point
                     WHERE shelf_id=%s ORDER BY led_index''', (shelf_id,)).fetchall()
             light_products = connection.execute(
-                '''SELECT gpl.guide_point_id, p.id, p.name, p.sku
+                '''SELECT gpl.guide_point_id, p.id, p.name, p.sku, p.is_active
                      FROM guide_product_light gpl
                      JOIN led_guide_point gp ON gp.id=gpl.guide_point_id
-                     JOIN product p ON p.id=gpl.product_id AND p.is_active
+                     JOIN product p ON p.id=gpl.product_id
                     WHERE gpl.branch_id=%s AND gp.shelf_id=%s
                     ORDER BY p.name, p.sku''',
                 (branch_id, shelf_id)).fetchall()
         products_by_light = {}
         for item in light_products:
             products_by_light.setdefault(str(item['guide_point_id']), []).append(
-                {'id': str(item['id']), 'name': item['name'], 'sku': item['sku']})
+                {'id': str(item['id']), 'name': item['name'], 'sku': item['sku'],
+                 'active': bool(item.get('is_active', True))})
         response.headers['Cache-Control'] = 'no-store'
         return {**_shelf(row),
                 'products': [_product(product) for product in products],

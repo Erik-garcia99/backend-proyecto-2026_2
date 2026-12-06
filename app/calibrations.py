@@ -586,7 +586,9 @@ def load_roi_context(connection, branch_id, roi_id, *, lock=False):
                  JOIN organization o ON o.id=b.organization_id AND o.is_active
                 WHERE r.id=%s AND s.branch_id=%s AND r.is_active'''
     if lock:
-        query += ' FOR UPDATE OF r'
+        # Una reasignación bloquea también el estante: no crear/preparar una
+        # sesión con una cámara que se acaba de trasladar.
+        query += ' FOR UPDATE OF s, r'
     row = connection.execute(query, (roi_id, branch_id)).fetchone()
     if not row:
         raise CalibrationError(404, 'roi_not_found', 'No encontramos esta zona en la sucursal.')

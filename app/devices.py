@@ -738,6 +738,8 @@ def create_router(current_user, get_connection, hub):
                 raise HTTPException(409, 'La luz tiene una guía activa; ciérrala antes de remapear')
             if light['led_index'] != body.channel:
                 raise HTTPException(422, 'La identidad física de la luz no puede cambiar')
+            if light['shelf_id'] != body.shelf_id:
+                raise HTTPException(409, 'Para mover la luz, usa Cambiar de estante en Estantes y confirma sus productos')
             shelf = shelf_in_branch(connection, branch_id, body.shelf_id)
             try:
                 updated = connection.execute(
@@ -998,4 +1000,7 @@ def create_router(current_user, get_connection, hub):
         response.headers['Cache-Control'] = 'no-store'
         return {'confirmed': True, 'req_id': req_id}
 
+    # Importación local: device_moves reutiliza las comprobaciones de este módulo.
+    from .device_moves import create_router as create_moves_router
+    router.include_router(create_moves_router(current_user, get_connection))
     return router
