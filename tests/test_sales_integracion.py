@@ -7,6 +7,7 @@ Sin cámara, InfluxDB, MQTT ni WSS: solo FastAPI + PostgreSQL real.
 """
 import logging
 import os
+import unittest
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from threading import Barrier
@@ -26,9 +27,11 @@ from app.security import create_pos_unlock_token, hash_password
 DATABASE_URL = os.environ.get('DATABASE_URL', '')
 DBNAME = conninfo_to_dict(DATABASE_URL).get('dbname', '') if DATABASE_URL else ''
 if os.environ.get('POS_TEST_DB') != '1' or 'test' not in DBNAME:
-    pytest.skip(
-        'PS-01..PS-05 requieren POS_TEST_DB=1 y una BD con "test" en el nombre',
-        allow_module_level=True,
+    # unittest.SkipTest a nivel módulo es reportado como "skipped" por unittest
+    # discover y también por pytest. pytest.skip(allow_module_level=True) solo
+    # funciona con pytest: bajo unittest se convierte en un ImportError.
+    raise unittest.SkipTest(
+        'PS-01..PS-05 requieren POS_TEST_DB=1 y una BD con "test" en el nombre'
     )
 
 ORG = UUID('10000000-0000-4000-8000-000000000001')
