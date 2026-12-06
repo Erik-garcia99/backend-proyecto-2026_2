@@ -76,7 +76,8 @@ class DeviceUpdate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     name: str = Field(min_length=1, max_length=120)
-    location: str = Field(min_length=1, max_length=160)
+    # El estante es una relación real; esta descripción histórica es opcional.
+    location: str | None = Field(default=None, min_length=1, max_length=160)
 
 
 class DeviceRegister(DeviceUpdate):
@@ -374,6 +375,7 @@ def create_router(current_user, get_connection, hub):
         with get_connection() as connection:
             require_branch(connection, branch_id, user)
             node = load_node(connection, branch_id, device_id, lock=True, candidate=True)
+            location = body.location if 'location' in body.model_fields_set else node.get('location')
             if body.gateway_id and node['rpi_identifier'] != body.gateway_id:
                 raise HTTPException(409, 'El dispositivo no pertenece al equipo seleccionado')
             if body.discovery_id:
@@ -386,7 +388,7 @@ def create_router(current_user, get_connection, hub):
                      registered_at=CASE WHEN node_code IS NULL THEN NOW() ELSE registered_at END,
                      registration_status='registered', updated_at=NOW()
                    WHERE id=%s RETURNING *''',
-                (body.name, body.location, code, device_id)).fetchone()
+                (body.name, location, code, device_id)).fetchone()
             connection.commit()
             updated = {**updated, 'rpi_identifier': node['rpi_identifier']}
         response.headers['Cache-Control'] = 'no-store'
@@ -398,10 +400,11 @@ def create_router(current_user, get_connection, hub):
         with get_connection() as connection:
             require_branch(connection, branch_id, user)
             node = load_node(connection, branch_id, device_id, lock=True)
+            location = body.location if 'location' in body.model_fields_set else node.get('location')
             updated = connection.execute(
                 '''UPDATE esp32_node SET name=%s, location=%s, updated_at=NOW()
                    WHERE id=%s RETURNING *''',
-                (body.name, body.location, device_id)).fetchone()
+                (body.name, location, device_id)).fetchone()
             record_change(connection, branch_id, user, 'device.updated',
                           node_id=device_id,
                           before={'name': node.get('name'), 'location': node.get('location')},
