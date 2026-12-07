@@ -16,6 +16,7 @@ from .physical_config import create_router as physical_config_router
 from .promotions import create_router as promotions_router
 from .favorites import create_router as favorites_router
 from .customer_promotion_preferences import create_router as customer_promotion_preferences_router
+from .customer_notifications import create_router as customer_notifications_router
 from .logs import create_router as logs_router
 from .branches import (create_router as branches_router, evaluate_branch_schedule,
                        normalize_operating_days, parse_time_value, format_time_value)
@@ -478,6 +479,7 @@ app.include_router(map_sheets_router(current_user, db.get_connection))
 app.include_router(physical_config_router(current_user, db.get_connection))
 app.include_router(promotions_router(current_user, db.get_connection))
 app.include_router(customer_promotion_preferences_router(current_user, db.get_connection))
+app.include_router(customer_notifications_router(current_user, db.get_connection))
 app.include_router(logs_router(current_user, db.get_connection))
 app.include_router(branches_router(current_user, db.get_connection))
 app.include_router(people_router(current_user, db.get_connection))
@@ -601,19 +603,23 @@ def customer_products(branch_id: UUID,
                       category: str | None = Query(None, max_length=100),
                       page: int = Query(1, ge=1),
                       page_size: int = Query(20, ge=1, le=50),
-                      user=Depends(current_user), response: Response = None):
+                      user=Depends(current_user), response: Response = None,
+                      product_id: UUID | None = None):
     if response is not None:
         response.headers['Cache-Control'] = 'no-store'
-    return _customer_products(branch_id, q, category, page, page_size, user)
+    return _customer_products(branch_id, q, category, page, page_size, user, product_id=product_id)
 
 
-def _customer_products(branch_id, q, category, page, page_size, user, favorites_user_id=None):
+def _customer_products(branch_id, q, category, page, page_size, user, favorites_user_id=None, product_id=None):
     with db.get_connection() as connection:
         branch = require_branch_actor(connection, branch_id, user, customer=True, staff=True, admin=True)
         org_id = branch['organization_id']
 
         params = [org_id]
         where_clauses = ['p.organization_id = %s', 'p.is_active = TRUE']
+        if product_id is not None:
+            where_clauses.append('p.id=%s')
+            params.append(product_id)
         if favorites_user_id is not None:
             where_clauses.append('EXISTS (SELECT 1 FROM customer_favorite f WHERE f.product_id=p.id AND f.user_id=%s)')
             params.append(favorites_user_id)
