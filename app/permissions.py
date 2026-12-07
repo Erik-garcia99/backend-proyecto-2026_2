@@ -23,6 +23,10 @@ USER_APPROVER_ROLES = frozenset({'owner', 'rh'})
 POS_SELLER_ALWAYS_ROLES = frozenset({'owner'})
 POS_SELLER_GRANTOR_ROLES = frozenset({'owner', 'rh'})
 
+# Promociones (decisión del operador 07/12): publicar con frecuencia es labor
+# de gerencia; dueño y SUDO también pueden. RRHH y empleados no publican.
+PROMOTION_EDITOR_ROLES = frozenset({'owner', 'manager', 'gerencia'})
+
 ADMIN = 'admin'
 STAFF = 'staff'
 CUSTOMER = 'customer'
@@ -50,6 +54,11 @@ def can_edit_map(user):
 def can_edit_branch(user):
     """Información, horario y capacidad de la tienda: owner, manager, gerencia o SUDO."""
     return is_superuser(user) or role(user) in {'owner', 'manager', 'gerencia'}
+
+
+def can_manage_promotions(user):
+    """Publicar promociones. RRHH no, aunque administre otras áreas."""
+    return is_superuser(user) or role(user) in PROMOTION_EDITOR_ROLES
 
 
 def is_staff(user):

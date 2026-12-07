@@ -3,8 +3,9 @@ import unittest
 from fastapi import HTTPException
 
 from app.permissions import (
-    ADMIN, CUSTOMER, STAFF, can_approve_users, can_create_users, is_admin,
-    is_customer, is_staff, is_superuser, require_actor, require_branch_actor,
+    ADMIN, CUSTOMER, STAFF, can_approve_users, can_create_users,
+    can_manage_promotions, is_admin, is_customer, is_staff, is_superuser,
+    require_actor, require_branch_actor,
 )
 
 BRANCH = 'b1a7c0de-3f25-4c8a-9b6e-7d2f5a9c1e33'
@@ -48,6 +49,14 @@ class RoleTests(unittest.TestCase):
         for role in ('manager', 'gerencia', 'employee', 'staff', 'customer'):
             with self.subTest(approver=role):
                 self.assertFalse(can_approve_users(user(role)))
+
+    def test_promotion_editor_excludes_rrhh_and_staff(self):
+        for role in ('owner', 'manager', 'gerencia', 'sudo'):
+            with self.subTest(editor=role):
+                self.assertTrue(can_manage_promotions(user(role, superuser=role == 'sudo')))
+        for role in ('rh', 'employee', 'staff', 'customer'):
+            with self.subTest(not_editor=role):
+                self.assertFalse(can_manage_promotions(user(role)))
 
     def test_predicates(self):
         self.assertTrue(is_superuser(user('sudo', superuser=True)))
