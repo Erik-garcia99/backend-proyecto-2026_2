@@ -71,6 +71,7 @@ class CustomerProductItem(BaseModel):
     shelf_name: str | None = None
     location_label: str | None = None
     has_guide: bool = False
+    is_favorite: bool = False
     availability: str = 'no_data'
     availability_label: str = 'Sin información reciente'
 
