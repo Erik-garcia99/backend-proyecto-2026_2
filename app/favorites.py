@@ -4,6 +4,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict
 
+from .permissions import require_branch_actor
 from .schemas import CustomerProductsResponse
 
 
@@ -34,6 +35,26 @@ def create_router(current_user, get_connection, list_products):
         response.headers['Cache-Control'] = 'no-store'
         return list_products(branch_id, q, category, page, page_size, user,
                              favorites_user_id=user['id'])
+
+    @router.get('/branches/{branch_id}/customers/{user_id}/favorites', response_model=CustomerProductsResponse)
+    def customer_favorites(branch_id: UUID, user_id: UUID, response: Response,
+                           q: str | None = Query(None, max_length=100),
+                           category: str | None = Query(None, max_length=100),
+                           page: int = Query(1, ge=1),
+                           page_size: int = Query(5, ge=1, le=50),
+                           user=Depends(current_user)):
+        """Consulta de favoritos de un cliente por personal autorizado de la sucursal."""
+        with get_connection() as connection:
+            branch = require_branch_actor(connection, branch_id, user, admin=True)
+            target = connection.execute(
+                '''SELECT id FROM "user"
+                    WHERE id=%s AND organization_id=%s AND lower(role)='customer' ''',
+                (user_id, branch['organization_id'])).fetchone()
+            if not target:
+                raise HTTPException(404, 'Cliente no encontrado en esta empresa')
+        response.headers['Cache-Control'] = 'no-store'
+        return list_products(branch_id, q, category, page, page_size, user,
+                             favorites_user_id=user_id)
 
     @router.post('/me/favorites')
     def add_favorite(body: FavoriteCreate, response: Response, user=Depends(current_user)):

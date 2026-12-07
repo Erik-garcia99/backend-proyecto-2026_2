@@ -691,14 +691,19 @@ def _customer_products(branch_id, q, category, page, page_size, user, favorites_
             LIMIT %s OFFSET %s
         '''
         rows = connection.execute(query_sql, tuple(query_params)).fetchall()
+        # En el listado del cliente se usan sus propios favoritos; en la
+        # consulta del personal se usan los del cliente consultado.
+        favorite_owner = favorites_user_id
+        if favorite_owner is None and (user.get('role') or '').lower() == 'customer':
+            favorite_owner = user['id']
         favorite_ids = set()
-        if (user.get('role') or '').lower() == 'customer' and rows:
+        if favorite_owner is not None and rows:
             favorite_ids = {str(row['product_id']) for row in connection.execute(
                 '''SELECT f.product_id FROM customer_favorite f
                    JOIN product p ON p.id=f.product_id
                    WHERE f.user_id=%s AND p.organization_id=%s
                      AND f.product_id=ANY(%s)''',
-                (user['id'], org_id, [row['id'] for row in rows])).fetchall()}
+                (favorite_owner, org_id, [row['id'] for row in rows])).fetchall()}
 
     items = []
     for r in rows:

@@ -105,7 +105,7 @@ class ProductCreate(BaseModel):
     sku: str = Field(min_length=1, max_length=80)
     name: str = Field(min_length=1, max_length=160)
     sale_price: Decimal = Field(ge=0, max_digits=12, decimal_places=4)
-    supplier_ids: list[UUID] = Field(default_factory=list, max_length=500)
+    supplier_ids: list[UUID] = Field(default_factory=list, max_length=1)
 
 
 class ProductUpdate(BaseModel):
@@ -114,7 +114,7 @@ class ProductUpdate(BaseModel):
     sku: str | None = Field(default=None, min_length=1, max_length=80)
     name: str | None = Field(default=None, min_length=1, max_length=160)
     sale_price: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=4)
-    supplier_ids: list[UUID] | None = Field(default=None, max_length=500)
+    supplier_ids: list[UUID] | None = Field(default=None, max_length=1)
     expected_updated_at: datetime
 
 
@@ -265,6 +265,10 @@ def product_suppliers(connection, product_id, organization_id):
 
 
 def validate_product_suppliers(connection, supplier_ids, organization_id, existing=()):
+    # Un producto pertenece a un solo proveedor: quitar uno y poner otro se hace
+    # reemplazando la lista, nunca acumulando dueños.
+    if len(supplier_ids) > 1:
+        raise HTTPException(422, 'Un producto solo puede tener un proveedor')
     if len(set(supplier_ids)) != len(supplier_ids):
         raise HTTPException(422, 'Hay un proveedor repetido')
     retained = set(existing)

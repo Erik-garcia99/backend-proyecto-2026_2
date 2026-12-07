@@ -46,6 +46,8 @@ class FavoritesTests(unittest.TestCase):
             return result(row={'id': BRANCH, 'organization_id': self.branch_org} if self.branch_exists else None)
         if 'SELECT id FROM product' in sql:
             return result(row={'id': PRODUCT} if params == (PRODUCT, ORG) and self.active else None)
+        if 'FROM "user"' in sql:
+            return result(row={'id': params[0]} if params[0] == USER else None)
         if 'INSERT INTO customer_favorite' in sql:
             self.saved.add((params[0], params[1]))
             return result()
@@ -56,9 +58,14 @@ class FavoritesTests(unittest.TestCase):
             return result(rows=[{'product_id': PRODUCT}] if (params[0], PRODUCT) in self.saved else [])
         if 'COUNT(*)' in sql or 'SELECT p.id, p.name' in sql:
             filtered = 'EXISTS (SELECT 1 FROM customer_favorite' in sql
-            visible = self.active and (not filtered or (self.user['id'], PRODUCT) in self.saved)
             if 'COUNT(*)' in sql:
+                # Parámetros: organization_id, favorites_user_id.
+                favorite_user = params[1] if filtered else None
+                visible = self.active and (not filtered or (favorite_user, PRODUCT) in self.saved)
                 return result(row={'total': int(visible)})
+            # La consulta de página lleva cinco branch_id antes de organization_id.
+            favorite_user = params[6] if filtered else None
+            visible = self.active and (not filtered or (favorite_user, PRODUCT) in self.saved)
             return result(rows=[{
                 'id': PRODUCT, 'name': 'Producto real de prueba', 'sku': 'P',
                 'sale_price': 12, 'shelf_id': None, 'roi_status': None,
@@ -93,6 +100,18 @@ class FavoritesTests(unittest.TestCase):
         self.assertEqual(self.saved, {(USER, PRODUCT)})
         self.user = {**self.user, 'id': USER}
         self.assertEqual(self.listing().json()['total'], 1)
+
+    def test_staff_reads_another_customers_favorites_read_only(self):
+        self.add()
+        self.user = {'id': UUID(int=99), 'role': 'owner', 'organization_id': ORG,
+                     'branch_id': BRANCH, 'is_superuser': False}
+        response = self.client.get(f'/branches/{BRANCH}/customers/{USER}/favorites')
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()['items'][0]['is_favorite'])
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        self.assertEqual(self.client.get(f'/branches/{BRANCH}/customers/{OTHER_USER}/favorites').status_code, 404)
+        self.user = {'id': USER, 'role': 'customer', 'organization_id': ORG}
+        self.assertEqual(self.client.get(f'/branches/{BRANCH}/customers/{USER}/favorites').status_code, 403)
 
     def test_remove_is_idempotent_and_accepts_deactivated_product(self):
         self.add()

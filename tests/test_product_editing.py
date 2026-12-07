@@ -155,6 +155,13 @@ class ProductEditingTests(unittest.TestCase):
         self.assertEqual(self.commits, 0)
         self.audit.assert_not_called()
 
+    def test_product_cannot_have_two_suppliers(self):
+        self.suppliers[OTHER_SUPPLIER] = True
+        response = self.update(supplier_ids=[str(SUPPLIER), str(OTHER_SUPPLIER)])
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(self.commits, 0)
+        self.audit.assert_not_called()
+
     def test_retained_inactive_supplier_is_not_silently_removed_or_blocking(self):
         self.suppliers[SUPPLIER] = False
         response = self.update(sale_price='20', supplier_ids=[str(SUPPLIER)])

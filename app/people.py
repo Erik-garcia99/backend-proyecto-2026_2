@@ -67,6 +67,12 @@ class PersonUpdate(BaseModel):
     role: str | None = Field(default=None, max_length=30)
 
 
+class PasswordReset(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra='forbid')
+
+    new_password: str = Field(min_length=8, max_length=128)
+
+
 class SupplierCreate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra='forbid')
 
@@ -282,6 +288,34 @@ def create_router(current_user, get_connection):
             connection.commit()
         _no_store(response)
         return {'message': 'Empleado dado de baja; su historial se conserva'}
+
+    @router.post('/branches/{branch_id}/employees/{user_id}/reset-password')
+    def reset_employee_password(branch_id: UUID, user_id: UUID, body: PasswordReset,
+                                response: Response, user=Depends(current_user)):
+        """Solo dueño, SUDO o RRHH restablecen la contraseña de un empleado."""
+        if not can_approve_users(user):
+            raise HTTPException(403, 'Solo owner, sudo o RRHH pueden cambiar contraseñas')
+        with get_connection() as connection:
+            branch = require_branch_actor(connection, branch_id, user, admin=True)
+            person = connection.execute(
+                f'''SELECT {PERSON_COLUMNS} FROM "user"
+                     WHERE id=%s AND branch_id=%s AND organization_id=%s
+                       AND lower(role)=ANY(%s) AND deactivated_at IS NULL''',
+                (user_id, branch['id'], branch['organization_id'], sorted(STAFF_ROLES_ALL))).fetchone()
+            if not person:
+                raise HTTPException(404, 'Empleado no encontrado en esta sucursal')
+            connection.execute(
+                'UPDATE "user" SET password_hash=%s, updated_at=NOW() WHERE id=%s',
+                (hash_password(body.new_password), person['id']))
+            # La contraseña anterior deja de servir: se cierran sus sesiones.
+            connection.execute(
+                '''UPDATE auth_session SET revoked_at=NOW()
+                    WHERE user_id=%s AND revoked_at IS NULL''', (person['id'],))
+            record_change(connection, branch_id, user, 'employee.password.reset',
+                          before=None, after={'userId': str(person['id'])})
+            connection.commit()
+        response.headers['Cache-Control'] = 'no-store'
+        return {'message': 'Contraseña actualizada. La persona deberá iniciar sesión de nuevo.'}
 
     # ---- Clientes --------------------------------------------------------- #
     @router.get('/branches/{branch_id}/customers')
@@ -523,6 +557,15 @@ def create_router(current_user, get_connection):
                     (link.product_id, branch['organization_id'])).fetchone()
                 if not product:
                     raise HTTPException(404, 'Hay un producto que no existe en esta empresa')
+                # Regla del sistema: un producto solo puede tener un proveedor.
+                # Validar antes de borrar evita dejar la lista a medias si el
+                # producto ya pertenece a otro proveedor de la misma empresa.
+                other = connection.execute(
+                    '''SELECT supplier_id FROM supplier_product
+                        WHERE product_id=%s AND supplier_id<>%s FOR SHARE''',
+                    (link.product_id, supplier_id)).fetchone()
+                if other:
+                    raise HTTPException(409, 'Este producto ya tiene otro proveedor. Quita la asociación de ese proveedor antes de asignarlo aquí.')
             connection.execute('DELETE FROM supplier_product WHERE supplier_id=%s', (supplier_id,))
             for link in body.products:
                 connection.execute(
