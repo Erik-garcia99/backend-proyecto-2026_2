@@ -108,8 +108,12 @@ class PromotionUpdate(BaseModel):
 
 
 def _load(connection, branch_id, promotion_id, lock=False):
+    # El bloqueo debe limitarse a promotion (p): PostgreSQL rechaza FOR UPDATE
+    # cuando la consulta tiene un LEFT JOIN y se intenta bloquear el lado
+    # anulable. FOR UPDATE OF p conserva la fila bloqueada sin tocar "user".
     row = connection.execute(
-        PROMOTION_COLUMNS + ' WHERE p.id=%s AND p.branch_id=%s' + (' FOR UPDATE' if lock else ''),
+        PROMOTION_COLUMNS + ' WHERE p.id=%s AND p.branch_id=%s'
+        + (' FOR UPDATE OF p' if lock else ''),
         (promotion_id, branch_id)).fetchone()
     if not row:
         raise HTTPException(404, 'Promoción no encontrada en esta sucursal')

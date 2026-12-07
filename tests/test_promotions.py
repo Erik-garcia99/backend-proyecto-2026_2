@@ -247,6 +247,22 @@ class PromotionTests(unittest.TestCase):
         self.assertEqual(edited.json()['version'], 1)
         self.assertEqual(edited.json()['message'], 'Mensaje nuevo')
 
+    def test_lock_queries_only_the_promotion_table(self):
+        queries = []
+        def handler(sql, params=()):
+            queries.append(sql)
+            if 'FROM promotion p' in sql:
+                return result(row=self.row)
+            return result()
+
+        response = self.client(FakeConnection(handler)).post(
+            f'/branches/{BRANCH}/promotions/{PROMO}/publish')
+        self.assertEqual(response.status_code, 200, response.text)
+        locked = [sql for sql in queries if 'FOR UPDATE' in sql]
+        self.assertTrue(locked)
+        for sql in locked:
+            self.assertIn('FOR UPDATE OF p', sql)
+
     def test_missing_promotion_is_404_and_phase_a_has_no_client_routes(self):
         client = self.client(FakeConnection(lambda sql, params=(): result()))
         self.assertEqual(client.get(f'/branches/{BRANCH}/promotions/{PROMO}').status_code, 404)
