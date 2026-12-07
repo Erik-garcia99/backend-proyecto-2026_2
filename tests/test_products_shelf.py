@@ -81,6 +81,7 @@ class CatalogBase(unittest.TestCase):
             devices, 'require_branch', return_value={'id': BRANCH, 'organization_id': ORG}
         ).start()
         self.addCleanup(patch.stopall)
+        patch.object(devices, 'record_change').start()
 
     def client(self, connection):
         @contextmanager
@@ -159,6 +160,8 @@ class ProductTests(CatalogBase):
             'sku': 'SKU-1',
             'name': 'Leche entera',
             'active': True,
+            'sale_price': None,
+            'updated_at': None,
         }])
         _, params = connection.calls[-1]
         self.assertEqual(params, (ORG, '%leche%', '%leche%', '%leche%', 5))
@@ -192,18 +195,18 @@ class ProductTests(CatalogBase):
         connection = FakeConnection(handler)
         response = self.client(connection).post(
             f'/branches/{BRANCH}/products',
-            json={'sku': '  SKU-9  ', 'name': '  Producto nuevo  '})
+            json={'sku': '  SKU-9  ', 'name': '  Producto nuevo  ', 'sale_price': '19.95'})
 
         self.assertEqual(response.status_code, 201)
         self.assertEqual(response.json()['sku'], 'SKU-9')
         self.assertEqual(connection.commits, 1)
         insert = next(item for item in connection.calls if item[0].startswith('INSERT INTO product'))
-        self.assertEqual(insert[1], (ORG, 'SKU-9', 'Producto nuevo'))
+        self.assertEqual(tuple(map(str, insert[1])), (str(ORG), 'SKU-9', 'Producto nuevo', '19.95'))
 
     def test_rejects_duplicate_sku_without_inserting(self):
         connection = FakeConnection(lambda sql, params: result(row={'?column?': 1}))
         response = self.client(connection).post(
-            f'/branches/{BRANCH}/products', json={'sku': 'SKU-1', 'name': 'Otra'})
+            f'/branches/{BRANCH}/products', json={'sku': 'SKU-1', 'name': 'Otra', 'sale_price': 12})
 
         self.assertEqual(response.status_code, 409)
         self.assertIn('SKU', response.json()['detail'])
@@ -217,7 +220,7 @@ class ProductTests(CatalogBase):
 
         connection = FakeConnection(handler)
         response = self.client(connection).post(
-            f'/branches/{BRANCH}/products', json={'sku': 'SKU-1', 'name': 'Otra'})
+            f'/branches/{BRANCH}/products', json={'sku': 'SKU-1', 'name': 'Otra', 'sale_price': 12})
 
         self.assertEqual(response.status_code, 409)
         self.assertEqual(connection.rollbacks, 1)
@@ -230,7 +233,7 @@ class ProductTests(CatalogBase):
         for body in ({'sku': '   ', 'name': 'Producto'},
                      {'sku': 'SKU', 'name': '   '},
                      {'sku': 'x' * 81, 'name': 'Producto'}):
-            self.assertEqual(client.post(f'/branches/{BRANCH}/products', json=body).status_code, 422)
+            self.assertEqual(client.post(f'/branches/{BRANCH}/products', json={**body, 'sale_price': 12}).status_code, 422)
         self.assertFalse(connection.calls)
 
     def test_limit_is_bounded(self):
@@ -416,5 +419,5 @@ class AccessTests(unittest.TestCase):
             raise AssertionError(sql)
 
         response = self.client(FakeConnection(handler)).post(
-            f'/branches/{BRANCH}/products', json={'sku': 'SKU', 'name': 'Producto'})
+            f'/branches/{BRANCH}/products', json={'sku': 'SKU', 'name': 'Producto', 'sale_price': 12})
         self.assertEqual(response.status_code, 403)
