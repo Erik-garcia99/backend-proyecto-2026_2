@@ -15,6 +15,7 @@ from .map_sheets import create_router as map_sheets_router
 from .physical_config import create_router as physical_config_router
 from .promotions import create_router as promotions_router
 from .favorites import create_router as favorites_router
+from .customer_promotion_preferences import create_router as customer_promotion_preferences_router
 from .logs import create_router as logs_router
 from .branches import (create_router as branches_router, evaluate_branch_schedule,
                        normalize_operating_days, parse_time_value, format_time_value)
@@ -476,6 +477,7 @@ app.include_router(store_maps_router(current_user, db.get_connection))
 app.include_router(map_sheets_router(current_user, db.get_connection))
 app.include_router(physical_config_router(current_user, db.get_connection))
 app.include_router(promotions_router(current_user, db.get_connection))
+app.include_router(customer_promotion_preferences_router(current_user, db.get_connection))
 app.include_router(logs_router(current_user, db.get_connection))
 app.include_router(branches_router(current_user, db.get_connection))
 app.include_router(people_router(current_user, db.get_connection))

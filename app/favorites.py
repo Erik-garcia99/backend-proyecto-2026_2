@@ -15,7 +15,7 @@ class FavoriteCreate(BaseModel):
 def require_customer(user):
     # No hay excepción de administración: tampoco SUDO consulta listas ajenas.
     if (user.get('role') or '').lower() != 'customer':
-        raise HTTPException(403, 'Solo los clientes pueden usar favoritos')
+        raise HTTPException(403, 'Esta opción es solo para clientes')
     if not user.get('organization_id'):
         raise HTTPException(403, 'Tu cuenta no tiene una organización disponible')
 
