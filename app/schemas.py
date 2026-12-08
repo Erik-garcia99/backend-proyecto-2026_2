@@ -185,6 +185,15 @@ class MessageResponse(BaseModel):
     message: str
 
 
+class CustomerCodeResponse(BaseModel):
+    # Código vigente de la organización para el registro de clientes.
+    # `None` significa que todavía no se generó; no es un código vacío.
+    customer_code: str | None = None
+    # Se conserva en la emisión para que las versiones anteriores de la app,
+    # que leían este texto, sigan funcionando durante el despliegue.
+    message: str | None = None
+
+
 class NotificationPreferences(BaseModel):
     low_stock: bool = True
     capacity: bool = True

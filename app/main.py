@@ -43,7 +43,7 @@ from .schemas import (BranchCreateRequest, BranchCreatedResponse, CustomerBranch
                       CustomerPurchaseItem, CustomerPurchasesResponse,
                        CustomerRegisterRequest, CustomerShelfItem, CustomerShelvesResponse,
                       LoginRequest,
-                      LoginResponse, LogoutRequest, MessageResponse, NotificationPreferences,
+                      CustomerCodeResponse, LoginResponse, LogoutRequest, MessageResponse, NotificationPreferences,
                       NotificationPreferencesUpdate, PasswordChangeRequest, PendingUserResponse,
                       ProfileUpdateRequest, RefreshRequest, RefreshResponse,
                       RegisterRequest, RegisterResponse, UserResponse)
@@ -329,14 +329,36 @@ def change_password(request:PasswordChangeRequest,user=Depends(current_user)):
         connection.commit()
     return MessageResponse(message='Contraseña actualizada')
 
-@app.post('/organizations/{organization_id}/customer-code', response_model=MessageResponse)
+def _require_customer_code_manager(user, organization_id):
+    """Mismo permiso para consultar y renovar el código de clientes."""
+    if not (is_superuser(user) or (role(user) == 'owner' and str(user.get('organization_id')) == str(organization_id))):
+        raise HTTPException(403, 'No tienes permisos para esta acción')
+
+
+@app.get('/organizations/{organization_id}/customer-code', response_model=CustomerCodeResponse)
+def get_customer_code(organization_id: UUID, user=Depends(current_user)):
+    """Consulta el código vigente sin generar uno nuevo.
+
+    La organización guarda un solo código; la app lo muestra al abrir la
+    pantalla para que no parezca que desaparece al salir y volver a entrar.
+    """
+    _require_customer_code_manager(user, organization_id)
+    with db.get_connection() as connection:
+        org = connection.execute(
+            'SELECT customer_code FROM organization WHERE id=%s AND is_active', (organization_id,)).fetchone()
+    if not org:
+        raise HTTPException(404, 'Organización no encontrada o inactiva')
+    return CustomerCodeResponse(customer_code=org['customer_code'])
+
+
+@app.post('/organizations/{organization_id}/customer-code', response_model=CustomerCodeResponse)
 def set_customer_code(organization_id: UUID, user=Depends(current_user)):
     """Genera/asigna un código simple de organización para registro de clientes.
 
-    Solo owner/admin de la organización (o SUDO) pueden hacerlo.
+    Solo owner/admin de la organización (o SUDO) pueden hacerlo. Reemplaza el
+    código anterior; los clientes ya registrados no se ven afectados.
     """
-    if not (is_superuser(user) or (role(user) == 'owner' and str(user.get('organization_id')) == str(organization_id))):
-        raise HTTPException(403, 'No tienes permisos para esta acción')
+    _require_customer_code_manager(user, organization_id)
     code = 'ORG-' + uuid4().hex[:6].upper()
     with db.get_connection() as connection:
         org = connection.execute('SELECT id FROM organization WHERE id=%s AND is_active', (organization_id,)).fetchone()
@@ -350,7 +372,7 @@ def set_customer_code(organization_id: UUID, user=Depends(current_user)):
             code = 'ORG-' + uuid4().hex[:6].upper()
         connection.execute('UPDATE organization SET customer_code=%s WHERE id=%s', (code, organization_id))
         connection.commit()
-    return MessageResponse(message=f'Código de organización generado: {code}')
+    return CustomerCodeResponse(customer_code=code, message=f'Código de organización generado: {code}')
 
 @app.get('/auth/pending', response_model=list[PendingUserResponse])
 def pending_users(user=Depends(current_user)):
