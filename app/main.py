@@ -35,7 +35,8 @@ from .rois import create_router as rois_router
 from .pos import PosError, create_router as pos_router, error_response as pos_error_response
 from .node_registration import make_router as node_router
 from .telemetry import (create_router as telemetry_router, read_occupancy, InfluxSettings, replace)
-from .registration_tokens import create_router as token_router, validate_branch_token, require_branch_access
+from .registration_tokens import create_router as token_router, require_branch_access
+from .gateway_registry import validate_gateway_token
 from .permissions import (can_approve_users, require_actor, require_branch_actor,
                           CUSTOMER, is_superuser, role)
 from .schemas import (BranchCreateRequest, BranchCreatedResponse, CustomerBranchItem, CustomerBranchesResponse,
@@ -56,7 +57,7 @@ from .security import (create_access_token, decode_access_token, hash_password,
 ORG_WIDE_ROLES = frozenset({'owner', 'gerencia'})
 
 gateway_hub = GatewayHub(db.get_connection,
-    validate_token=lambda branch_id, digest: validate_branch_token(db.get_connection, branch_id, digest))
+    validate_token=lambda gateway_id, digest: validate_gateway_token(db.get_connection, gateway_id, digest))
 
 @asynccontextmanager
 async def lifespan(_):

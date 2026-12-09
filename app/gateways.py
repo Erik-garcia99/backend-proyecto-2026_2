@@ -7,17 +7,14 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field
+from .security import generate_registration_token
 from .security_tokens import token_hash
-from .gateway_registry import enroll, verify_proof, active_token
+from .gateway_registry import enroll, verify_proof
 import secrets
 
 
 class GatewayCommand(BaseModel):
     command: Literal['tcp.enable', 'tcp.disable', 'wifi.update', 'status', 'snapshot.request']
-
-
-class GatewayTokenRequest(BaseModel):
-    branch_token: str
 
 
 class GatewayNameRequest(BaseModel):
@@ -81,16 +78,20 @@ class GatewayHub:
         try:
             if previous:
                 await previous['ws'].close(code=1012)
-            await ws.send_json({'type': 'auth_status',
+            status = {'type': 'auth_status',
                 'status': 'registered' if session['authorized'] else 'token_invalid',
-                'gateway_id': identifier, 'branch_id': str(session['branch_id'])})
+                'gateway_id': identifier, 'branch_id': str(session['branch_id'])}
+            if gateway.get('issued_token'):
+                # Token propio recién emitido: el gateway lo guarda y reconecta.
+                status['gateway_token'] = gateway['issued_token']
+            await ws.send_json(status)
             while True:
                 try:
                     raw = await asyncio.wait_for(ws.receive_text(), self.heartbeat_seconds)
                 except asyncio.TimeoutError:
                     try:
                         session['authorized'] = await asyncio.to_thread(
-                            self.validate_token, session['branch_id'], session['token_hash'])
+                            self.validate_token, identifier, session['token_hash'])
                         status = 'registered' if session['authorized'] else 'token_invalid'
                     except Exception:
                         status = 'backend_unavailable'
@@ -131,12 +132,12 @@ class GatewayHub:
         if command != 'gateway.token':
             try:
                 valid = session['authorized'] and await asyncio.to_thread(
-                    self.validate_token, session['branch_id'], session['token_hash'])
+                    self.validate_token, identifier, session['token_hash'])
             except Exception:
-                raise HTTPException(503, 'No se pudo comprobar el token de sucursal') from None
+                raise HTTPException(503, 'No se pudo comprobar el token del gateway') from None
             if not valid:
                 session['authorized'] = False
-                raise HTTPException(409, 'Token de sucursal inválido; actualícelo sin cambiar Wi-Fi')
+                raise HTTPException(409, 'Token del gateway inválido; actualícelo desde la app sin cambiar Wi-Fi')
         if self.sessions.get(identifier) is not session:
             raise HTTPException(503, 'Cambió la conexión; consulte estado antes de repetir')
         if len(session['pending']) >= 16:
@@ -209,18 +210,15 @@ def create_router(hub, current_user, get_connection):
 
     def gateway_state(gateway_id, gateway):
         session = hub.sessions.get(gateway_id)
-        with get_connection() as connection:
-            valid = connection.execute('''SELECT 1 FROM organization_token WHERE id=%s AND is_active
-                AND revoked_at IS NULL AND 'register_gateway'=ANY(scopes)
-                AND (expires_at IS NULL OR expires_at>NOW())''', (gateway['registered_with_token'],)).fetchone()
-        token_valid = bool(valid) and (session is None or session['authorized'])
+        token_valid = bool(gateway.get('token_hash')) and gateway.get('token_revoked_at') is None
+        token_valid = token_valid and (session is None or session['authorized'])
         status = ('registered' if token_valid else 'token_invalid') if gateway['device_public_key'] else 'not_enrolled'
         return {'gateway_id': gateway_id, 'branch_id': str(gateway['branch_id']),
                 'name': gateway.get('display_name') or 'Gateway',
                 'connected': session is not None and token_valid,
                 'recovery_available': session is not None,
                 'registration_status': status,
-                'alert': 'Actualice el token de sucursal' if status == 'token_invalid' else None}
+                'alert': 'Rote el token del gateway' if status == 'token_invalid' else None}
 
     @router.get('/gateways')
     def list_gateways(user: dict = Depends(current_user)):
@@ -251,13 +249,27 @@ def create_router(hub, current_user, get_connection):
         return gateway_state(gateway_id, row)
 
     @router.post('/gateways/{gateway_id}/token')
-    async def replace_token(gateway_id: str, body: GatewayTokenRequest, gateway=Depends(authorized)):
-        if not 1 <= len(body.branch_token) <= 255:
-            raise HTTPException(422, 'Token incorrecto')
+    async def replace_token(gateway_id: str, gateway=Depends(authorized)):
+        """Rota solo este gateway: el token se genera en el servidor y se entrega por WSS."""
+        token = generate_registration_token()
         with get_connection() as connection:
-            if not active_token(connection, token_hash(body.branch_token), gateway['branch_id']):
-                raise HTTPException(400, 'El token no es vigente o pertenece a otra sucursal')
-        return await hub.send(gateway_id, 'gateway.token', body.branch_token)
+            previous = connection.execute('''SELECT token_hash,token_issued_at,token_revoked_at
+                FROM gateway WHERE id=%s FOR UPDATE''', (gateway['id'],)).fetchone()
+            connection.execute('''UPDATE gateway SET token_hash=%s,token_issued_at=NOW(),
+                token_revoked_at=NULL,updated_at=NOW() WHERE id=%s''',
+                (token_hash(token), gateway['id']))
+            connection.commit()
+        try:
+            return await hub.send(gateway_id, 'gateway.token', token)
+        except HTTPException:
+            # La Raspberry no confirmó: no dejar inválido el token anterior.
+            with get_connection() as connection:
+                connection.execute('''UPDATE gateway SET token_hash=%s,token_issued_at=%s,
+                    token_revoked_at=%s,updated_at=NOW() WHERE id=%s''',
+                    (previous['token_hash'], previous['token_issued_at'],
+                     previous['token_revoked_at'], gateway['id']))
+                connection.commit()
+            raise
 
     @router.post('/gateways/{gateway_id}/commands')
     async def command(gateway_id: str, body: GatewayCommand, gateway=Depends(authorized)):

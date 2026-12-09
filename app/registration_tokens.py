@@ -11,15 +11,6 @@ def require_branch_access(user, branch_id, organization_id):
         return
     raise HTTPException(403,'No tienes permisos sobre esta sucursal')
 
-def validate_branch_token(get_connection,branch_id,digest):
-    with get_connection() as connection:
-        return connection.execute('''SELECT 1 FROM organization_token t
-            JOIN branch b ON b.id=t.branch_id AND b.organization_id=t.organization_id
-            JOIN organization o ON o.id=b.organization_id
-            WHERE t.branch_id=%s AND t.token_hash=%s AND t.is_active AND t.revoked_at IS NULL
-            AND b.is_active AND o.is_active AND 'register_gateway'=ANY(t.scopes)
-            AND (t.expires_at IS NULL OR t.expires_at>NOW()) LIMIT 1''',(branch_id,digest)).fetchone() is not None
-
 def create_router(current_user,get_connection,hub):
     router=APIRouter(tags=['Registration tokens'])
 
