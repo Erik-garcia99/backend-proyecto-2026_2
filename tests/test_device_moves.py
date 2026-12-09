@@ -73,6 +73,8 @@ class Connection:
             rows = [{'product_id': value} for value in self.products]
         elif sql.startswith('DELETE FROM guide_product_light'):
             self.products.clear()
+        elif sql.startswith('DELETE FROM led_guide_point'):
+            self.light = None
         elif sql.startswith('UPDATE led_guide_point'):
             if self.fail_light:
                 raise UniqueViolation('simulated legacy uniqueness')
@@ -261,6 +263,33 @@ class MoveTests(unittest.TestCase):
         self.assertEqual(self.connection.light['shelf_id'], SOURCE)
         self.assertEqual(self.connection.commits, 0)
 
+    def test_unlink_light_frees_channel_and_keeps_the_shelf(self):
+        self.connection = Connection('guide')
+        response = self.client.delete(f'/branches/{BRANCH}/devices/{NODE}/lights/{LIGHT}')
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()['deleted'])
+        self.assertIsNone(self.connection.light)
+        self.assertEqual(self.connection.products, [])
+        self.assertEqual(self.connection.commits, 1)
+        self.assertEqual(self.audit.call_args.args[3], 'light.unlinked')
+        self.assertFalse(any('DELETE FROM shelf ' in sql or 'DELETE FROM product ' in sql
+                             for sql, _ in self.connection.commands))
+
+    def test_unlink_light_is_blocked_while_its_guide_is_active(self):
+        self.connection = Connection('guide')
+        self.connection.active_guide = True
+        response = self.client.delete(f'/branches/{BRANCH}/devices/{NODE}/lights/{LIGHT}')
+        self.assertEqual(response.status_code, 409)
+        self.assertIsNotNone(self.connection.light)
+        self.assert_no_writes()
+
+    def test_unlink_light_requires_admin(self):
+        self.connection = Connection('guide')
+        self.user['role'] = 'employee'
+        response = self.client.delete(f'/branches/{BRANCH}/devices/{NODE}/lights/{LIGHT}')
+        self.assertEqual(response.status_code, 403)
+        self.assert_no_writes()
+
     def test_old_edit_endpoint_cannot_bypass_move_confirmation(self):
         self.connection = Connection('guide')
         @contextmanager
@@ -285,3 +314,4 @@ class MoveTests(unittest.TestCase):
         paths = app.openapi()['paths']
         self.assertIn('/branches/{branch_id}/devices/{device_id}/shelf/move', paths)
         self.assertIn('/branches/{branch_id}/devices/{device_id}/lights/{light_id}/move', paths)
+        self.assertIn('/branches/{branch_id}/devices/{device_id}/lights/{light_id}', paths)

@@ -152,4 +152,37 @@ def create_router(current_user, get_connection):
                 'channel': int(light['led_index']), 'fromShelfId': str(body.source_shelf_id),
                 'shelfId': str(body.shelf_id), 'moved': moved}
 
+    @router.delete('/branches/{branch_id}/devices/{device_id}/lights/{light_id}')
+    def unlink_light(branch_id: UUID, device_id: UUID, light_id: UUID,
+                     response: Response, user=Depends(current_user)):
+        """Saca el LED del estante: libera su canal y conserva el producto."""
+        with get_connection() as connection:
+            require_branch_actor(connection, branch_id, user, admin=True)
+            load_node(connection, branch_id, device_id, node_type='guide', lock=True)
+            light = connection.execute(
+                'SELECT * FROM led_guide_point WHERE id=%s AND node_id=%s FOR UPDATE',
+                (light_id, device_id)).fetchone()
+            if not light:
+                raise HTTPException(404, 'No encontramos esta luz en la guía')
+            active = connection.execute(
+                '''SELECT 1 FROM led_guide_request WHERE guide_point_id=%s
+                    AND (status IN ('pending','active') OR closing) LIMIT 1''',
+                (light_id,)).fetchone()
+            if active:
+                raise HTTPException(409, 'Apaga y cierra la guía activa antes de desvincular esta luz')
+            products = connection.execute(
+                'SELECT product_id FROM guide_product_light WHERE guide_point_id=%s FOR UPDATE',
+                (light_id,)).fetchall()
+            connection.execute('DELETE FROM guide_product_light WHERE guide_point_id=%s', (light_id,))
+            connection.execute('DELETE FROM led_guide_point WHERE id=%s', (light_id,))
+            record_change(connection, branch_id, user, 'light.unlinked', node_id=device_id,
+                          before={'shelfId': str(light['shelf_id']), 'lightId': str(light_id),
+                                  'channel': int(light['led_index']),
+                                  'productIds': sorted(str(row['product_id']) for row in products)},
+                          after={'shelfId': str(light['shelf_id']), 'lightId': None, 'productIds': []})
+            connection.commit()
+        response.headers['Cache-Control'] = 'no-store'
+        return {'id': str(light_id), 'channel': int(light['led_index']),
+                'shelfId': str(light['shelf_id']), 'deleted': True}
+
     return router
