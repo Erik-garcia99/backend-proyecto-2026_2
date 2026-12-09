@@ -1,6 +1,7 @@
 """Canal saliente de gateways; las órdenes y conexiones viven en memoria."""
 import asyncio
 import json
+import time
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -25,6 +26,19 @@ class GatewayNameRequest(BaseModel):
 
 
 class GatewayHub:
+    # Vigencia por orden: una orden vieja no debe ejecutarse después de que el
+    # cliente dejó de esperarla. `timeout` explícito del llamador manda.
+    COMMAND_TTL_SECONDS = {
+        'status': 15, 'light.test': 15, 'guide.status': 15, 'calibration.status': 15,
+        'snapshot.request': 20,
+        'guide.start': 30, 'guide.stop': 30, 'node.reset': 30, 'roi.set': 30,
+        'cfg.set': 30, 'tcp.disable': 30, 'calibrate': 30, 'calibration.cancel': 30,
+        'gateway.token': 30,
+        'tcp.enable': 45,
+        'wifi.update': 60, 'calibration.commit': 60,
+    }
+    DEFAULT_COMMAND_TTL_SECONDS = 30
+
     def __init__(self, get_connection, timeout=60, validate_token=None):
         self.get_connection, self.timeout = get_connection, timeout
         self.validate_token = validate_token
@@ -132,7 +146,10 @@ class GatewayHub:
         session['pending'][message_id] = future
         try:
             async with session['lock']:
-                message = {'type': 'command', 'id': message_id, 'command': command}
+                ttl = timeout if timeout is not None else self.COMMAND_TTL_SECONDS.get(
+                    command, self.DEFAULT_COMMAND_TTL_SECONDS)
+                message = {'type': 'command', 'id': message_id, 'command': command,
+                           'expires_at': time.time() + ttl}
                 if command == 'gateway.token':
                     message['branch_token'] = branch_token
                 elif isinstance(payload, dict):
