@@ -165,6 +165,10 @@ class BranchEndpointsTests(unittest.TestCase):
         self.assertEqual(body['closing_time'], '21:00')
         self.assertEqual(body['operating_days'], [1, 2, 3, 4, 5, 6, 7])
         self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        # Varias Raspberry por sucursal: una fila por sucursal, no una por gateway.
+        detail = next(sql for sql, _ in self.connection.executed if 'b.updated_at' in sql)
+        self.assertIn('bool_or(g.is_online)', detail)
+        self.assertNotIn('LEFT JOIN gateway', detail)
 
     def test_patch_branch_updates_fields_and_logs(self):
         self.set_user(role='manager', branch_id=BRANCH)

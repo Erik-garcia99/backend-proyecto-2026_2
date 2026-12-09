@@ -453,10 +453,10 @@ def create_router(current_user, get_connection):
             rows = connection.execute('''SELECT b.id,b.name,b.organization_id,
                     b.timezone,b.business_category,b.opening_time,b.closing_time,
                     b.operating_days,b.is_temporarily_closed,
-                    COALESCE(g.is_online,FALSE) AS is_online
+                    COALESCE((SELECT bool_or(g.is_online) FROM gateway g
+                              WHERE g.branch_id=b.id AND g.is_active),FALSE) AS is_online
                 FROM branch b
                 JOIN organization o ON o.id=b.organization_id
-                LEFT JOIN gateway g ON g.branch_id=b.id AND g.is_active
                 WHERE b.is_active AND o.is_active AND (%s OR (b.organization_id=%s
                     AND (%s OR b.id=%s))) ORDER BY b.name,b.id''',
                 (user['is_superuser'], user['organization_id'], user['role'].lower() in {'owner', 'gerencia'},

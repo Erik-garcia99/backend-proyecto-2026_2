@@ -238,9 +238,9 @@ BRANCH_DETAIL_SQL = '''
            b.timezone, b.business_category, b.opening_time, b.closing_time,
            b.operating_days, b.max_capacity_people, b.occupancy_near_pct,
            b.phone, b.description, b.is_temporarily_closed, b.updated_at,
-           COALESCE(g.is_online, FALSE) AS gateway_online
+           COALESCE((SELECT bool_or(g.is_online) FROM gateway g
+                     WHERE g.branch_id = b.id AND g.is_active), FALSE) AS gateway_online
     FROM branch b
-    LEFT JOIN gateway g ON g.branch_id = b.id AND g.is_active
     WHERE b.id = %s AND b.is_active
 '''
 

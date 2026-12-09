@@ -56,8 +56,6 @@ def enroll(get_connection, identifier, public_key, raw_token):
                 # Lock the token row to serialize enrollment / rotation and usage limits.
                 limits = connection.execute('SELECT max_uses,use_count FROM organization_token WHERE id=%s FOR UPDATE',
                                             (token['id'],)).fetchone()
-                if not existing and connection.execute('SELECT id FROM gateway WHERE branch_id=%s', (token['branch_id'],)).fetchone():
-                    raise HTTPException(409, 'La sucursal ya tiene una Raspberry; solicite reemplazo a soporte')
                 # Recheck after acquiring the row lock, including revocation.
                 if not active_token(connection, digest, token['branch_id']):
                     raise HTTPException(403, 'Token de sucursal revocado durante el registro')
@@ -75,5 +73,8 @@ def enroll(get_connection, identifier, public_key, raw_token):
                     (token['branch_id'],identifier,public_key,token['id'])).fetchone()
             connection.commit()
             return {**row, 'token_valid': True, 'token_hash': digest}
-    except UniqueViolation:
-        raise HTTPException(409, 'La sucursal ya tiene una Raspberry; solicite reemplazo a soporte') from None
+    except UniqueViolation as exc:
+        if getattr(exc.diag, 'constraint_name', None) == 'gateway_branch_id_key':
+            raise HTTPException(409, 'La base aún limita a una Raspberry por sucursal; '
+                                     'aplique scripts/migrate_multi_gateway.sql') from None
+        raise HTTPException(409, 'Registro concurrente del mismo gateway; consulte su estado antes de repetir') from None

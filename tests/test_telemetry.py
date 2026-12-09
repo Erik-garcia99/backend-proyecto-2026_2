@@ -309,6 +309,9 @@ class RouterTests(unittest.TestCase):
             'business_category': None,
         }])
         self.assertEqual(self.connection.execute.call_args.args[1], (False, ORG, False, BRANCH))
+        sql = self.connection.execute.call_args.args[0]
+        self.assertIn('bool_or(g.is_online)', sql)
+        self.assertNotIn('LEFT JOIN gateway', sql)
         self.assertEqual(response.headers['Cache-Control'], 'no-store')
 
     def test_branch_list_marks_closed_branch_offline_even_with_online_gateway(self):
