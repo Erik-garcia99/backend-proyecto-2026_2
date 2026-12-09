@@ -259,14 +259,13 @@ def create_router(hub, current_user, get_connection):
         token = generate_registration_token()
         with get_connection() as connection:
             previous = connection.execute('''SELECT token_hash,token_issued_at,token_revoked_at
-                FROM gateway WHERE id=%s FOR UPDATE''', (gateway['id'],)).fetchone()
+                FROM gateway WHERE id=%s FOR NO KEY UPDATE''', (gateway['id'],)).fetchone()
             connection.execute('''UPDATE gateway SET token_hash=%s,token_issued_at=NOW(),
                 token_revoked_at=NULL,updated_at=NOW() WHERE id=%s''',
                 (token_hash(token), gateway['id']))
             connection.commit()
-        try:
-            return await hub.send(gateway_id, 'gateway.token', token)
-        except HTTPException:
+
+        def restore():
             # La Raspberry no confirmó: no dejar inválido el token anterior.
             with get_connection() as connection:
                 connection.execute('''UPDATE gateway SET token_hash=%s,token_issued_at=%s,
@@ -274,7 +273,15 @@ def create_router(hub, current_user, get_connection):
                     (previous['token_hash'], previous['token_issued_at'],
                      previous['token_revoked_at'], gateway['id']))
                 connection.commit()
+
+        try:
+            response = await hub.send(gateway_id, 'gateway.token', token)
+        except HTTPException:
+            restore()
             raise
+        if response.get('ok') is not True:
+            restore()
+        return response
 
     @router.post('/gateways/{gateway_id}/commands')
     async def command(gateway_id: str, body: GatewayCommand, gateway=Depends(authorized)):
