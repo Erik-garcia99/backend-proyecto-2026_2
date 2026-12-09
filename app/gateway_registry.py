@@ -66,10 +66,9 @@ def enroll(get_connection, identifier, public_key, raw_token):
                 return {**existing, 'token_valid': True, 'token_hash': digest, 'issued_token': None}
             token = active_token(connection, digest, existing['branch_id'] if existing else None)
             if token:
-                # El token de sucursal no reemplaza un token propio vigente.
-                if own_hash and existing['token_revoked_at'] is None:
-                    raise HTTPException(403, 'El gateway ya tiene un token propio; '
-                                             'use su token o rótelo desde la app')
+                # El token de sucursal sigue siendo la credencial de alta: con la
+                # prueba de identidad del equipo puede reemitir el token propio
+                # (recuperación). No autentica a un gateway sin su llave privada.
                 if not existing or existing['device_public_key'] is None:
                     # Lock the token row to serialize enrollment / rotation and usage limits.
                     limits = connection.execute('SELECT max_uses,use_count FROM organization_token WHERE id=%s FOR UPDATE',

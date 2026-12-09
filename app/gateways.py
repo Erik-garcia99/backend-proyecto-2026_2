@@ -1,6 +1,7 @@
 """Canal saliente de gateways; las órdenes y conexiones viven en memoria."""
 import asyncio
 import json
+import logging
 import time
 from typing import Literal
 from uuid import UUID, uuid4
@@ -11,6 +12,8 @@ from .security import generate_registration_token
 from .security_tokens import token_hash
 from .gateway_registry import enroll, verify_proof
 import secrets
+
+log = logging.getLogger(__name__)
 
 
 class GatewayCommand(BaseModel):
@@ -58,6 +61,8 @@ class GatewayHub:
             verify_proof(identifier, nonce, public_key, proof['signature'])
             gateway = await asyncio.to_thread(enroll, self.get_connection, identifier, public_key, raw_token)
         except HTTPException as exc:
+            # Motivo visible en logs; nunca se registra el token presentado.
+            log.warning('Registro de gateway %s rechazado: %s', identifier, exc.detail)
             await ws.send_json({'type': 'auth_status', 'status': 'registration_rejected', 'message': exc.detail})
             await ws.close(code=1008)
             return

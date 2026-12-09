@@ -78,14 +78,15 @@ class GatewayEnrollTests(unittest.TestCase):
         self.assertIsNone(result['issued_token'])
         self.assertFalse(any('UPDATE organization_token' in sql for sql, _ in connection.executed))
 
-    def test_branch_token_cannot_replace_an_active_gateway_token(self):
+    def test_valid_branch_token_reissues_after_losing_gateway_token(self):
         existing = {'id': GATEWAY, 'branch_id': BRANCH, 'rpi_identifier': 'rpi-1',
                     'is_active': True, 'device_public_key': 'key',
                     'token_hash': token_hash('T' * 32), 'token_revoked_at': None}
         connection = FakeConnection(existing, existing=existing, branch_token='B' * 32)
-        with self.assertRaises(HTTPException) as error:
-            enroll(lambda: connection, 'rpi-1', 'key', 'B' * 32)
-        self.assertEqual(error.exception.status_code, 403)
+        result = enroll(lambda: connection, 'rpi-1', 'key', 'B' * 32)
+        self.assertTrue(result['token_valid'])
+        self.assertIsNotNone(result['issued_token'])
+        self.assertEqual(result['token_hash'], token_hash(result['issued_token']))
 
     def test_revoked_token_keeps_recovery_session_without_authorization(self):
         existing = {'id': GATEWAY, 'branch_id': BRANCH, 'rpi_identifier': 'rpi-1',
