@@ -6,13 +6,13 @@ import logging
 import math
 import os
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
 
 from .branches import evaluate_branch_schedule
@@ -34,6 +34,14 @@ def provider_error(result):
     if not message:
         message = result.text or ''
     return ' '.join(str(message).split())[:300]
+
+
+def provider_error_redacted(settings, result):
+    """Error del proveedor sin el token de lectura (SEC-T13)."""
+    message = provider_error(result)
+    if settings.token:
+        message = message.replace(settings.token, '***')
+    return message
 
 
 @dataclass(frozen=True)
@@ -118,6 +126,53 @@ class OccupancyResponse(BaseModel):
     age_seconds: int | None
     stale_after_seconds: int
     status: Literal['ok', 'stale', 'no_data']
+
+
+class OccupancyBucket(BaseModel):
+    time: datetime
+    occupancy: float
+
+
+class OccupancyHistoryResponse(BaseModel):
+    branch_id: UUID
+    start: datetime
+    end: datetime
+    window_seconds: int
+    points: list[OccupancyBucket]
+
+
+# Contrato de batería del nodo de aforo (F-29), medido por el firmware y
+# almacenado por la RPi en InfluxDB como event_type de telemetría.
+BATTERY_PCT_MEASUREMENT = 'battery_pct'
+BATTERY_MV_MEASUREMENT = 'voltage_mv'
+BATTERY_LOW_PCT = 20
+BATTERY_STALE_SECONDS = 180
+
+
+class BatteryResponse(BaseModel):
+    branch_id: UUID
+    device_id: UUID
+    battery_pct: float | None
+    voltage_mv: float | None
+    measured_at: datetime | None
+    age_seconds: int | None
+    stale_after_seconds: int
+    status: Literal['ok', 'stale', 'no_data']
+    low: bool
+
+
+class BatteryBucket(BaseModel):
+    time: datetime
+    battery_pct: float
+
+
+class BatteryHistoryResponse(BaseModel):
+    branch_id: UUID
+    device_id: UUID
+    start: datetime
+    end: datetime
+    window_seconds: int
+    points: list[BatteryBucket]
 
 
 class HealthResponse(BaseModel):
@@ -237,6 +292,97 @@ def parse_influxql(data, column='temperature_c'):
     return max(points, key=lambda p: datetime.fromisoformat(p[0].replace('Z', '+00:00'))) if points else None
 
 
+def parse_iso_time(value):
+    """RFC3339 tolerante a nanosegundos (Python <3.11 acepta máximo 6 decimales)."""
+    text = str(value).strip().replace('Z', '+00:00')
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        if '.' not in text:
+            raise
+        base, rest = text.split('.', 1)
+        digits = ''
+        for char in rest:
+            if not char.isdigit():
+                break
+            digits += char
+        if not digits:
+            raise
+        return datetime.fromisoformat(base + '.' + digits[:6].ljust(6, '0') + rest[len(digits):])
+
+
+def history_flux(settings, branch_id, start, stop, window_seconds,
+                 measurement=None, field=None):
+    measurement = settings.occupancy_measurement if measurement is None else measurement
+    field = settings.occupancy_field if field is None else field
+    q = flux_string
+    nodes = ('' if settings.node_ids is None else
+             '  |> filter(fn: (r) => contains(value: r["esp_id"], set: ['
+             + ','.join(q(str(UUID(str(n)))) for n in settings.node_ids) + ']))\n')
+    return (f'from(bucket: {q(settings.bucket)})\n'
+            f'  |> range(start: {q(start.isoformat())}, stop: {q(stop.isoformat())})\n'
+            f'  |> filter(fn: (r) => r._measurement == {q(measurement)}'
+            f' and r._field == {q(field)}'
+            f' and r[{q(settings.branch_tag)}] == {q(branch_id)})\n'
+            + nodes +
+            f'  |> aggregateWindow(every: {int(window_seconds)}s, fn: mean, createEmpty: false)\n'
+            '  |> group()\n  |> sort(columns: ["_time"])\n'
+            '  |> keep(columns: ["_time", "_value"])')
+
+
+def history_influxql(settings, branch_id, start, stop, window_seconds,
+                     measurement=None, field=None, column='occupancy'):
+    measurement = settings.occupancy_measurement if measurement is None else measurement
+    field = settings.occupancy_field if field is None else field
+    # branch_id is a server-validated UUID, never free-form query input.
+    nodes = ''
+    if settings.node_ids is not None:
+        nodes = 'AND (' + ' OR '.join(
+            f'"esp_id" = \'{UUID(str(n))}\'' for n in settings.node_ids) + ') '
+    return (f'SELECT mean({influx_identifier(field)}) '
+            f'AS {influx_identifier(column)} '
+            f'FROM {influx_identifier(measurement)} '
+            f'WHERE {influx_identifier(settings.branch_tag)} = \'{UUID(str(branch_id))}\' '
+            + nodes +
+            f"AND time >= '{start.isoformat()}' AND time <= '{stop.isoformat()}' "
+            f'GROUP BY time({int(window_seconds)}s) fill(none) ORDER BY time ASC')
+
+
+def parse_flux_history(text):
+    header = None
+    points = []
+    for row in csv.reader(io.StringIO(text)):
+        if not row or row[0].startswith('#'):
+            continue
+        if '_time' in row and '_value' in row:
+            header = row
+            continue
+        if 'error' in row:
+            raise ValueError('Influx query error')
+        if header:
+            record = dict(zip(header, row))
+            if record.get('_time') and record.get('_value') not in (None, ''):
+                points.append((parse_iso_time(record['_time']), float(record['_value'])))
+    if text.strip() and header is None:
+        raise ValueError('Unexpected Influx CSV')
+    return sorted(points)
+
+
+def parse_influxql_history(data, column='occupancy'):
+    if not isinstance(data, dict) or data.get('error') or not isinstance(data.get('results'), list):
+        raise ValueError('Unexpected Influx response')
+    points = []
+    for result in data['results']:
+        if result.get('error'):
+            raise ValueError('Influx query error')
+        for series in result.get('series', []):
+            for row in series.get('values', []):
+                record = dict(zip(series['columns'], row))
+                if record.get('time') and record.get(column) is not None:
+                    points.append((parse_iso_time(record['time']), float(record[column])))
+    return sorted(points)
+
+
 def _fetch_point(settings, branch_id, measurement, field, column):
     """Consulta el último punto (measured_at, value) o None; errores -> HTTPException."""
     if settings.node_ids == ():
@@ -259,10 +405,10 @@ def _fetch_point(settings, branch_id, measurement, field, column):
                                     headers={**headers, 'Accept': 'application/json'})
             if result.status_code in {401, 403}:
                 log.warning('InfluxDB rechazó el token de lectura (HTTP %s): %s',
-                            result.status_code, provider_error(result))
+                            result.status_code, provider_error_redacted(settings, result))
                 raise HTTPException(503, 'Revisa el token de lectura y sus permisos en InfluxDB')
             if result.status_code == 429:
-                log.warning('InfluxDB limitó las consultas (HTTP 429): %s', provider_error(result))
+                log.warning('InfluxDB limitó las consultas (HTTP 429): %s', provider_error_redacted(settings, result))
                 raise HTTPException(503, 'InfluxDB alcanzó su límite de consultas; intenta más tarde')
             result.raise_for_status()
             point = parse_flux(result.text) if settings.version == '2' else parse_influxql(result.json(), column)
@@ -281,7 +427,7 @@ def _fetch_point(settings, branch_id, measurement, field, column):
         if result is not None:
             log.warning('InfluxDB respondió HTTP %s (db=%r rp=%r measurement=%r field=%r): %s',
                         result.status_code, settings.database, settings.retention_policy,
-                        measurement, field, provider_error(result))
+                        measurement, field, provider_error_redacted(settings, result))
         else:
             log.warning('No se pudo conectar a InfluxDB (%s)', type(exc).__name__)
         raise HTTPException(502, 'No se pudo consultar InfluxDB; revisa versión, esquema y configuración') from None
@@ -334,7 +480,8 @@ def _fetch_point_by_esp(settings, esp_id, measurement, field='value'):
         raise HTTPException(504, 'InfluxDB tardó demasiado en responder') from None
     except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, OverflowError, csv.Error) as exc:
         if result is not None:
-            log.warning('InfluxDB respondió HTTP %s: %s', result.status_code, provider_error(result))
+            log.warning('InfluxDB respondió HTTP %s: %s', result.status_code,
+                        provider_error_redacted(settings, result))
         else:
             log.warning('No se pudo conectar a InfluxDB (%s)', type(exc).__name__)
         raise HTTPException(502, 'No se pudo consultar InfluxDB; revisa versión, esquema y configuración') from None
@@ -398,6 +545,94 @@ def read_occupancy(settings, branch_id):
                              measured_at=measured_at, age_seconds=age,
                              stale_after_seconds=settings.occupancy_stale_seconds,
                               status=status)
+
+
+def _read_history(settings, branch_id, start, stop, window_seconds, measurement, field):
+    """Serie agregada por franja; errores del proveedor -> HTTPException."""
+    if settings.node_ids == ():
+        return []
+    headers = {'Authorization': 'Token ' + settings.token}
+    result = None
+    try:
+        with httpx.Client(timeout=settings.timeout_seconds, follow_redirects=False) as client:
+            if settings.version == '2':
+                result = client.post(
+                    settings.url + '/api/v2/query', params={'org': settings.org},
+                    headers={**headers, 'Accept': 'application/csv',
+                             'Content-Type': 'application/vnd.flux'},
+                    content=history_flux(settings, branch_id, start, stop,
+                                         window_seconds, measurement, field).encode())
+            else:
+                params = {'db': settings.database,
+                          'q': history_influxql(settings, branch_id, start, stop,
+                                                window_seconds, measurement, field)}
+                if settings.retention_policy:
+                    params['rp'] = settings.retention_policy
+                result = client.get(settings.url + '/query', params=params,
+                                    headers={**headers, 'Accept': 'application/json'})
+            if result.status_code in {401, 403}:
+                log.warning('InfluxDB rechazó el token de lectura (HTTP %s): %s',
+                            result.status_code, provider_error_redacted(settings, result))
+                raise HTTPException(503, 'Revisa el token de lectura y sus permisos en InfluxDB')
+            if result.status_code == 429:
+                log.warning('InfluxDB limitó las consultas (HTTP 429): %s',
+                            provider_error_redacted(settings, result))
+                raise HTTPException(503, 'InfluxDB alcanzó su límite de consultas; intenta más tarde')
+            result.raise_for_status()
+            return (parse_flux_history(result.text) if settings.version == '2'
+                    else parse_influxql_history(result.json()))
+    except httpx.TimeoutException:
+        log.warning('InfluxDB no respondió en %s s', settings.timeout_seconds)
+        raise HTTPException(504, 'InfluxDB tardó demasiado en responder') from None
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, OverflowError, csv.Error):
+        if result is not None:
+            log.warning('InfluxDB respondió HTTP %s al consultar historial: %s',
+                        result.status_code, provider_error_redacted(settings, result))
+        else:
+            log.warning('No se pudo conectar a InfluxDB para el historial')
+        raise HTTPException(502, 'No se pudo consultar InfluxDB; revisa versión, esquema y configuración') from None
+
+
+def read_occupancy_history(settings, branch_id, start, stop, window_seconds):
+    points = _read_history(settings, branch_id, start, stop, window_seconds,
+                           settings.occupancy_measurement, settings.occupancy_field)
+    buckets = []
+    for measured_at, value in points:
+        if not math.isfinite(value) or not 0 <= value <= 100:
+            raise HTTPException(502, 'InfluxDB devolvió un aforo inválido')
+        buckets.append(OccupancyBucket(time=measured_at, occupancy=round(value, 1)))
+    return buckets
+
+
+def read_battery(settings, branch_id, esp_id):
+    """Último nivel y voltaje de batería del nodo (F-29)."""
+    pct = _fetch_point_by_esp(settings, esp_id, BATTERY_PCT_MEASUREMENT)
+    mv = _fetch_point_by_esp(settings, esp_id, BATTERY_MV_MEASUREMENT)
+    if pct is not None and not 0 <= pct[1] <= 100:
+        raise HTTPException(502, 'InfluxDB devolvió un nivel de batería inválido')
+    if mv is not None and mv[1] < 0:
+        raise HTTPException(502, 'InfluxDB devolvió un voltaje de batería inválido')
+    measured_at = pct[0] if pct else (mv[0] if mv else None)
+    age, status = _age_and_status(measured_at, BATTERY_STALE_SECONDS)
+    return BatteryResponse(
+        branch_id=branch_id, device_id=UUID(str(esp_id)),
+        battery_pct=round(pct[1], 1) if pct else None,
+        voltage_mv=round(mv[1], 1) if mv else None,
+        measured_at=measured_at, age_seconds=age,
+        stale_after_seconds=BATTERY_STALE_SECONDS, status=status,
+        low=bool(pct and pct[1] < BATTERY_LOW_PCT))
+
+
+def read_battery_history(settings, branch_id, esp_id, start, stop, window_seconds):
+    filtered = replace(settings, node_ids=(str(esp_id),))
+    points = _read_history(filtered, branch_id, start, stop, window_seconds,
+                           BATTERY_PCT_MEASUREMENT, 'value')
+    buckets = []
+    for measured_at, value in points:
+        if not math.isfinite(value) or not 0 <= value <= 100:
+            raise HTTPException(502, 'InfluxDB devolvió un nivel de batería inválido')
+        buckets.append(BatteryBucket(time=measured_at, battery_pct=round(value, 1)))
+    return buckets
 
 
 def read_roi_occupancy(settings, branch_id, roi_id, context):
@@ -499,6 +734,30 @@ def create_router(current_user, get_connection):
                   AND n.registration_status='registered' ''', (branch_id,)).fetchall()
         return replace(InfluxSettings.from_env(), node_ids=tuple(str(n['id']) for n in nodes))
 
+    def registered_device(branch_id, device_id):
+        with get_connection() as connection:
+            node = connection.execute(
+                '''SELECT n.id FROM esp32_node n JOIN gateway g ON g.id=n.gateway_id
+                   WHERE n.id=%s AND g.branch_id=%s AND g.is_active
+                     AND n.node_code IS NOT NULL AND n.registration_status='registered' ''',
+                (device_id, branch_id)).fetchone()
+        if not node:
+            raise HTTPException(404, 'Dispositivo no encontrado en esta sucursal')
+        return str(node['id'])
+
+    def history_range(start, end, window):
+        def utc(value):
+            return (value.replace(tzinfo=timezone.utc) if value.tzinfo is None
+                    else value.astimezone(timezone.utc))
+
+        stop = utc(end or datetime.now(timezone.utc))
+        begin = utc(start or stop - timedelta(hours=24))
+        if begin >= stop:
+            raise HTTPException(422, 'El rango debe tener inicio anterior al fin')
+        if stop - begin > timedelta(days=31):
+            raise HTTPException(422, 'El rango máximo es de 31 días')
+        return begin, stop, {'15m': 900, '1h': 3600, '6h': 21600, '1d': 86400}[window]
+
     @router.get('/branches/{branch_id}/telemetry/temperature/latest', response_model=TemperatureResponse)
     def latest(branch_id: UUID, response: Response, user=Depends(current_user)):
         authorized_branch(branch_id, user)
@@ -510,6 +769,48 @@ def create_router(current_user, get_connection):
         authorized_branch(branch_id, user)
         response.headers['Cache-Control'] = 'no-store'
         return read_occupancy(registered_settings(branch_id), branch_id)
+
+    @router.get('/branches/{branch_id}/telemetry/occupancy/history',
+                response_model=OccupancyHistoryResponse)
+    def occupancy_history(branch_id: UUID, response: Response,
+                          start: datetime | None = None, end: datetime | None = None,
+                          window: str = Query('1h', pattern='^(15m|1h|6h|1d)$'),
+                          user=Depends(current_user)):
+        """Histórico de aforo por franja (F-24). Fechas ISO 8601; sin zona se asume UTC."""
+        authorized_branch(branch_id, user)
+        response.headers['Cache-Control'] = 'no-store'
+        begin, stop, seconds = history_range(start, end, window)
+        return OccupancyHistoryResponse(
+            branch_id=branch_id, start=begin, end=stop, window_seconds=seconds,
+            points=read_occupancy_history(registered_settings(branch_id), branch_id,
+                                          begin, stop, seconds))
+
+    @router.get('/branches/{branch_id}/devices/{device_id}/battery/latest',
+                response_model=BatteryResponse)
+    def battery_latest(branch_id: UUID, device_id: UUID, response: Response,
+                       user=Depends(current_user)):
+        """Último nivel de batería del nodo de aforo (F-29)."""
+        authorized_branch(branch_id, user)
+        esp_id = registered_device(branch_id, device_id)
+        response.headers['Cache-Control'] = 'no-store'
+        return read_battery(registered_settings(branch_id), branch_id, esp_id)
+
+    @router.get('/branches/{branch_id}/devices/{device_id}/battery/history',
+                response_model=BatteryHistoryResponse)
+    def battery_history(branch_id: UUID, device_id: UUID, response: Response,
+                        start: datetime | None = None, end: datetime | None = None,
+                        window: str = Query('1h', pattern='^(15m|1h|6h|1d)$'),
+                        user=Depends(current_user)):
+        """Histórico de batería por franja. Fechas ISO 8601; sin zona se asume UTC."""
+        authorized_branch(branch_id, user)
+        esp_id = registered_device(branch_id, device_id)
+        response.headers['Cache-Control'] = 'no-store'
+        begin, stop, seconds = history_range(start, end, window)
+        return BatteryHistoryResponse(
+            branch_id=branch_id, device_id=device_id, start=begin, end=stop,
+            window_seconds=seconds,
+            points=read_battery_history(registered_settings(branch_id), branch_id,
+                                        esp_id, begin, stop, seconds))
 
     @router.get('/branches/{branch_id}/devices/{device_id}/health', response_model=HealthResponse)
     def device_health(branch_id: UUID, device_id: UUID, response: Response, user=Depends(current_user)):

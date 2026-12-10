@@ -34,7 +34,8 @@ from .guide import create_router as guide_router, create_gateway_router as guide
 from .rois import create_router as rois_router
 from .pos import PosError, create_router as pos_router, error_response as pos_error_response
 from .node_registration import make_router as node_router
-from .telemetry import (create_router as telemetry_router, read_occupancy, InfluxSettings, replace)
+from .telemetry import (create_router as telemetry_router, read_occupancy, read_battery,
+                        InfluxSettings, replace)
 from .registration_tokens import create_router as token_router, require_branch_access
 from .gateway_registry import validate_gateway_token
 from .permissions import (can_approve_users, require_actor, require_branch_actor,
@@ -59,13 +60,21 @@ ORG_WIDE_ROLES = frozenset({'owner', 'gerencia'})
 gateway_hub = GatewayHub(db.get_connection,
     validate_token=lambda gateway_id, digest: validate_gateway_token(db.get_connection, gateway_id, digest))
 
+
+def read_node_battery(esp_id, branch_id):
+    """Lector de batería para el monitor de alertas; sin Influx configurado no inventa."""
+    try:
+        return read_battery(InfluxSettings.from_env(), branch_id, esp_id).battery_pct
+    except HTTPException:
+        return None
+
 @asynccontextmanager
 async def lifespan(_):
     db.pool.open()
     try:
         await asyncio.to_thread(db.pool.wait, 30)
         stop_alerts = asyncio.Event()
-        alerts_task = asyncio.create_task(alerts_monitor(db.get_connection, stop_alerts))
+        alerts_task = asyncio.create_task(alerts_monitor(db.get_connection, stop_alerts, read_node_battery))
         stop_visual = asyncio.Event()
         visual_task = asyncio.create_task(
             visual_alerts_monitor(db.get_connection, stop_visual))

@@ -11,12 +11,14 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from app.telemetry import (InfluxSettings, can_read_branch, create_router, flux_query,
-                           influxql_query, parse_flux, parse_influxql, read_occupancy,
+                           influxql_query, parse_flux, parse_influxql, read_battery,
+                           read_battery_history, read_occupancy, read_occupancy_history,
                            read_temperature)
 
 BRANCH = UUID('11111111-1111-4111-8111-111111111111')
 OTHER_BRANCH = UUID('22222222-2222-4222-8222-222222222222')
 ORG = UUID('33333333-3333-4333-8333-333333333333')
+NODE = UUID('44444444-4444-4444-8444-444444444444')
 SETTINGS = InfluxSettings('2', 'https://example.influxdata.com', 'test-secret',
                           'environment', 'temperature_c', 'branch_id', org='org', bucket='iot')
 
@@ -57,6 +59,20 @@ class InfluxTests(unittest.TestCase):
             result = reader(settings, BRANCH)
         return result, requests
 
+    def history_with_response(self, response, settings=SETTINGS):
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            return response
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        stop = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        with patch('app.telemetry.httpx.Client', return_value=client):
+            result = read_occupancy_history(settings, BRANCH, start, stop, 3600)
+        return result, requests
+
     def test_recent_temperature_and_flux_request(self):
         timestamp = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
         data, requests = self.read_with_response(httpx.Response(200, text=csv_point(timestamp)))
@@ -91,6 +107,12 @@ class InfluxTests(unittest.TestCase):
                 self.read_with_response(httpx.Response(provider_status, text='test-secret'))
             self.assertEqual(raised.exception.status_code, status)
             self.assertNotIn('test-secret', raised.exception.detail)
+
+    def test_provider_error_logs_do_not_leak_token(self):
+        with self.assertLogs('app.telemetry', level='WARNING') as captured:
+            with self.assertRaises(HTTPException):
+                self.read_with_response(httpx.Response(401, text='test-secret'))
+        self.assertFalse(any('test-secret' in line for line in captured.output))
 
     def test_timeout(self):
         with self.assertRaises(HTTPException) as raised:
@@ -166,6 +188,116 @@ class InfluxTests(unittest.TestCase):
         self.assertEqual(requests[0].url.params['rp'], 'autogen')
         self.assertIn(str(BRANCH), requests[0].url.params['q'])
 
+    def test_occupancy_history_flux_groups_by_window(self):
+        text = ('#datatype,string,long,dateTime:RFC3339,double\n'
+                ',result,table,_time,_value\n'
+                ',,0,2026-12-01T00:00:00Z,10\n'
+                ',,0,2026-12-01T01:00:00.123456789Z,20.55\n')
+        points, requests = self.history_with_response(httpx.Response(200, text=text))
+        self.assertEqual([p.occupancy for p in points], [10, 20.6])
+        self.assertEqual(points[0].time.tzinfo, timezone.utc)
+        body = requests[0].content.decode()
+        self.assertIn('aggregateWindow(every: 3600s', body)
+        self.assertIn('range(start:', body)
+        self.assertIn('"occupancy"', body)
+        self.assertIn(str(BRANCH), body)
+
+    def test_occupancy_history_influxql_groups_by_window(self):
+        payload = {'results': [{'series': [{'columns': ['time', 'occupancy'],
+                                            'values': [['2026-12-01T01:00:00Z', 4],
+                                                       ['2026-12-01T00:00:00Z', 2],
+                                                       ['2026-12-01T02:00:00Z', None]]}]}]}
+        settings = replace(SETTINGS, version='3', database='iot')
+        points, requests = self.history_with_response(httpx.Response(200, json=payload), settings)
+        self.assertEqual([p.occupancy for p in points], [2, 4])
+        query = requests[0].url.params['q']
+        self.assertIn('GROUP BY time(3600s)', query)
+        self.assertIn('FROM "occupancy"', query)
+        self.assertIn(str(BRANCH), query)
+
+    def test_occupancy_history_rejects_invalid_values(self):
+        text = (',result,table,_time,_value\n'
+                ',,0,2026-12-01T00:00:00Z,101\n')
+        with self.assertRaises(HTTPException) as raised:
+            self.history_with_response(httpx.Response(200, text=text))
+        self.assertEqual(raised.exception.status_code, 502)
+
+    def test_occupancy_history_provider_error_is_redacted(self):
+        with self.assertLogs('app.telemetry', level='WARNING') as captured:
+            with self.assertRaises(HTTPException):
+                self.history_with_response(httpx.Response(401, text='test-secret'))
+        self.assertFalse(any('test-secret' in line for line in captured.output))
+
+    def battery_with_responses(self, responses, settings=SETTINGS):
+        requests = []
+        queue = list(responses)
+
+        def handler(request):
+            requests.append(request)
+            return queue.pop(0)
+
+        transport = httpx.MockTransport(handler)
+        real_client = httpx.Client
+        with patch('app.telemetry.httpx.Client',
+                   side_effect=lambda *a, **k: real_client(transport=transport)):
+            result = read_battery(settings, BRANCH, str(NODE))
+        return result, requests
+
+    def test_battery_latest_reads_percentage_and_voltage(self):
+        recent = (datetime.now(timezone.utc) - timedelta(seconds=20)).isoformat()
+        csv = lambda value: f',result,table,_time,_value\n,,0,{recent},{value}\n'
+        data, requests = self.battery_with_responses(
+            [httpx.Response(200, text=csv(75)), httpx.Response(200, text=csv(3950))])
+        self.assertEqual(data.battery_pct, 75)
+        self.assertEqual(data.voltage_mv, 3950)
+        self.assertFalse(data.low)
+        self.assertEqual(data.status, 'ok')
+        self.assertIn('battery_pct', requests[0].content.decode())
+        self.assertIn('voltage_mv', requests[1].content.decode())
+
+    def test_battery_low_and_stale(self):
+        old = (datetime.now(timezone.utc) - timedelta(seconds=400)).isoformat()
+        text = f',result,table,_time,_value\n,,0,{old},15\n'
+        data, _ = self.battery_with_responses(
+            [httpx.Response(200, text=text), httpx.Response(200, text='')])
+        self.assertTrue(data.low)
+        self.assertIsNone(data.voltage_mv)
+        self.assertEqual(data.status, 'stale')
+
+    def test_battery_no_data_and_invalid_value(self):
+        data, _ = self.battery_with_responses(
+            [httpx.Response(200, text=''), httpx.Response(200, text='')])
+        self.assertEqual(data.status, 'no_data')
+        self.assertIsNone(data.battery_pct)
+        self.assertFalse(data.low)
+        recent = datetime.now(timezone.utc).isoformat()
+        text = f',result,table,_time,_value\n,,0,{recent},101\n'
+        with self.assertRaises(HTTPException) as raised:
+            self.battery_with_responses([httpx.Response(200, text=text),
+                                         httpx.Response(200, text='')])
+        self.assertEqual(raised.exception.status_code, 502)
+
+    def test_battery_history_filters_node_and_measurement(self):
+        text = (',result,table,_time,_value\n'
+                ',,0,2026-12-01T00:00:00Z,55\n'
+                ',,0,2026-12-01T01:00:00Z,45.5\n')
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            return httpx.Response(200, text=text)
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        stop = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        with patch('app.telemetry.httpx.Client', return_value=client):
+            points = read_battery_history(SETTINGS, BRANCH, str(NODE), start, stop, 3600)
+        self.assertEqual([p.battery_pct for p in points], [55, 45.5])
+        body = requests[0].content.decode()
+        self.assertIn('battery_pct', body)
+        self.assertIn(str(NODE), body)
+        self.assertIn('aggregateWindow(every: 3600s', body)
+
     def test_empty_influxql_and_error_response(self):
         self.assertIsNone(parse_influxql({'results': [{}]}))
         with self.assertRaises(ValueError):
@@ -228,6 +360,8 @@ class RouterTests(unittest.TestCase):
         self.client = TestClient(app)
         self.path = f'/branches/{BRANCH}/telemetry/temperature/latest'
         self.occupancy_path = f'/branches/{BRANCH}/telemetry/occupancy/latest'
+        self.history_path = f'/branches/{BRANCH}/telemetry/occupancy/history'
+        self.battery_path = f'/branches/{BRANCH}/devices/{NODE}/battery/latest'
 
     def test_unauthenticated_and_foreign_branch_never_query_influx(self):
         with patch('app.telemetry.read_temperature') as read:
@@ -263,6 +397,49 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers['Cache-Control'], 'no-store')
         self.assertEqual(response.json()['occupancy'], 2)
+
+    def test_occupancy_history_requires_branch_access(self):
+        with patch('app.telemetry.read_occupancy_history') as read:
+            self.user = None
+            self.assertEqual(self.client.get(self.history_path).status_code, 401)
+            self.user = {'is_superuser': False, 'organization_id': ORG,
+                         'branch_id': OTHER_BRANCH, 'role': 'employee'}
+            self.assertEqual(self.client.get(self.history_path).status_code, 403)
+            read.assert_not_called()
+
+    def test_battery_requires_branch_access(self):
+        with patch('app.telemetry.read_battery') as read:
+            self.user = None
+            self.assertEqual(self.client.get(self.battery_path).status_code, 401)
+            self.user = {'is_superuser': False, 'organization_id': ORG,
+                         'branch_id': OTHER_BRANCH, 'role': 'employee'}
+            self.assertEqual(self.client.get(self.battery_path).status_code, 403)
+            read.assert_not_called()
+
+    def test_authorized_battery_response(self):
+        payload = {'branch_id': BRANCH, 'device_id': NODE, 'battery_pct': 15,
+                   'voltage_mv': 3550, 'measured_at': datetime.now(timezone.utc).isoformat(),
+                   'age_seconds': 5, 'stale_after_seconds': 180, 'status': 'ok',
+                   'low': True}
+        with patch('app.telemetry.InfluxSettings.from_env', return_value=SETTINGS), \
+                patch('app.telemetry.read_battery', return_value=payload):
+            response = self.client.get(self.battery_path)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        self.assertTrue(response.json()['low'])
+
+    def test_occupancy_history_validates_range_and_returns_no_store(self):
+        self.assertEqual(self.client.get(
+            self.history_path + '?start=2026-12-02T00:00:00Z&end=2026-12-01T00:00:00Z').status_code, 422)
+        self.assertEqual(self.client.get(self.history_path + '?window=2h').status_code, 422)
+        with patch('app.telemetry.InfluxSettings.from_env', return_value=SETTINGS), \
+                patch('app.telemetry.read_occupancy_history', return_value=[]) as read:
+            response = self.client.get(
+                self.history_path + '?start=2026-12-01T00:00:00Z&end=2026-12-01T06:00:00Z&window=1h')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        self.assertEqual(response.json()['window_seconds'], 3600)
+        self.assertEqual(read.call_args.args[3] - read.call_args.args[2], timedelta(hours=6))
 
     def test_authorized_response_and_no_store(self):
         payload = {'branch_id': BRANCH, 'temperature_c': None, 'measured_at': None,
