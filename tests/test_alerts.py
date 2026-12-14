@@ -7,7 +7,7 @@ from unittest.mock import Mock
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.alerts import create_router, episode, heartbeat_condition, scan_heartbeats
+from app.alerts import create_router, episode, heartbeat_condition, scan_batteries, scan_heartbeats
 
 B = UUID('11111111-1111-4111-8111-111111111111')
 O = UUID('22222222-2222-4222-8222-222222222222')
@@ -171,7 +171,11 @@ class HeartbeatTest(unittest.TestCase):
             Mock(), Mock(fetchone=lambda: existing),
             Mock(fetchone=lambda: {'id': A}), Mock()]
         episode(connection, branch_id=B, node_id=N, gateway_id=A,
-                condition=condition, metadata={'source': 'signed_node_heartbeat'})
+                condition=condition, metadata={'source': 'signed_node_heartbeat'},
+                alert_type='node_offline', severity='warning',
+                message='No se recibió heartbeat del nodo durante al menos 45 segundos',
+                recovered_message='Se volvió a recibir heartbeat del nodo',
+                key=f'heartbeat:{N}')
         return connection
 
     def test_open_persists_and_logs(self):
@@ -195,7 +199,8 @@ class HeartbeatTest(unittest.TestCase):
     def test_no_unknown_episode(self):
         connection = Mock()
         episode(connection, branch_id=B, node_id=N, gateway_id=A,
-                condition=None, metadata={})
+                condition=None, metadata={}, alert_type='node_offline', severity='warning',
+                message='x', recovered_message='y', key=f'heartbeat:{N}')
         connection.execute.assert_not_called()
 
     def test_healthy_without_existing_episode_does_not_write(self):
@@ -214,6 +219,84 @@ class HeartbeatTest(unittest.TestCase):
         for term in ("n.node_code IS NOT NULL", "n.registration_status='registered'",
                      'g.is_active', 'b.is_active', 'o.is_active', 'FOR UPDATE OF n'):
             self.assertIn(term, sql)
+
+
+class BatteryConnection:
+    def __init__(self, rows, existing=None):
+        self.rows, self.existing, self.calls = rows, existing, []
+
+    def execute(self, sql, params=None):
+        self.calls.append((sql, params))
+        if sql.lstrip().startswith('SELECT n.id'):
+            return Mock(fetchall=lambda: self.rows)
+        if 'SELECT id FROM alert' in sql:
+            return Mock(fetchone=lambda: self.existing)
+        if sql.lstrip().startswith('INSERT INTO alert'):
+            return Mock(fetchone=lambda: {'id': A})
+        return Mock()
+
+    def commit(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class BatteryScanTest(unittest.TestCase):
+    ROWS = [{'id': N, 'gateway_id': A, 'name': 'Aforo', 'branch_id': B}]
+
+    def scan(self, pct, existing=None, rows=None):
+        connection = BatteryConnection(self.ROWS if rows is None else rows, existing)
+
+        def get_connection():
+            return connection
+
+        reader = (lambda esp, branch: pct) if not callable(pct) else pct
+        scan_batteries(get_connection, reader)
+        return connection
+
+    def sql(self, connection):
+        return '\n'.join(sql for sql, _ in connection.calls)
+
+    def test_only_access_counter_nodes_are_scanned(self):
+        connection = self.scan(50)
+        sql = connection.calls[0][0]
+        self.assertIn("n.node_type='access_counter'", sql)
+        self.assertIn('FOR UPDATE OF n', sql)
+
+    def test_low_battery_updates_node_and_opens_alert(self):
+        connection = self.scan(15)
+        sql = self.sql(connection)
+        self.assertIn('UPDATE esp32_node SET battery_level_pct', sql)
+        alerts = [params for query, params in connection.calls
+                  if query.lstrip().startswith('INSERT INTO alert')]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn('battery_low', alerts[0])
+
+    def test_normal_battery_updates_node_without_alert(self):
+        connection = self.scan(80)
+        sql = self.sql(connection)
+        self.assertIn('UPDATE esp32_node SET battery_level_pct', sql)
+        self.assertNotIn('INSERT INTO alert', sql)
+
+    def test_ok_battery_resolves_existing_alert(self):
+        connection = self.scan(80, existing={'id': A})
+        self.assertIn("status='resolved'", self.sql(connection))
+
+    def test_unknown_or_failed_reading_does_not_write(self):
+        connection = self.scan(lambda esp, branch: None)
+        sql = self.sql(connection)
+        self.assertNotIn('UPDATE esp32_node', sql)
+        self.assertNotIn('INSERT INTO alert', sql)
+        with self.assertLogs('app.alerts', level='WARNING'):
+            connection = self.scan(
+                lambda esp, branch: (_ for _ in ()).throw(RuntimeError()))
+        sql = self.sql(connection)
+        self.assertNotIn('UPDATE esp32_node', sql)
+        self.assertNotIn('INSERT INTO alert', sql)
 
 
 if __name__ == '__main__':

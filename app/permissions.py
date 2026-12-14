@@ -23,6 +23,10 @@ USER_APPROVER_ROLES = frozenset({'owner', 'rh'})
 POS_SELLER_ALWAYS_ROLES = frozenset({'owner'})
 POS_SELLER_GRANTOR_ROLES = frozenset({'owner', 'rh'})
 
+# Promociones (decisión del operador 07/12): publicar con frecuencia es labor
+# de gerencia; dueño y SUDO también pueden. RRHH y empleados no publican.
+PROMOTION_EDITOR_ROLES = frozenset({'owner', 'manager', 'gerencia'})
+
 ADMIN = 'admin'
 STAFF = 'staff'
 CUSTOMER = 'customer'
@@ -45,6 +49,16 @@ def is_admin(user):
 def can_edit_map(user):
     """Distribución del local: RRHH no edita, aunque administre otros módulos."""
     return is_superuser(user) or role(user) in {'owner', 'manager', 'gerencia'}
+
+
+def can_edit_branch(user):
+    """Información, horario y capacidad de la tienda: owner, manager, gerencia o SUDO."""
+    return is_superuser(user) or role(user) in {'owner', 'manager', 'gerencia'}
+
+
+def can_manage_promotions(user):
+    """Publicar promociones. RRHH no, aunque administre otras áreas."""
+    return is_superuser(user) or role(user) in PROMOTION_EDITOR_ROLES
 
 
 def is_staff(user):
@@ -103,7 +117,11 @@ def require_branch_actor(connection, branch_id, user, *, admin=False, staff=Fals
                     ((ADMIN, admin), (STAFF, staff), (CUSTOMER, customer)) if flag)
     require_actor(user, *allowed)
     branch = connection.execute(
-        '''SELECT b.id, b.organization_id, b.name, b.address, b.max_capacity_people, b.occupancy_near_pct FROM branch b
+        '''SELECT b.id, b.organization_id, b.name, b.address, b.timezone,
+                  b.business_category, b.max_capacity_people, b.occupancy_near_pct,
+                  b.opening_time, b.closing_time, b.operating_days,
+                  b.phone, b.description, b.is_temporarily_closed
+           FROM branch b
            JOIN organization o ON o.id=b.organization_id
            WHERE b.id=%s AND b.is_active AND o.is_active''',
         (branch_id,)).fetchone()

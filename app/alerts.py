@@ -5,6 +5,7 @@ productores necesitan contratos de ingestión propios, no escrituras desde la UI
 """
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Literal, get_args
 from uuid import UUID
@@ -19,6 +20,8 @@ TYPES = list(get_args(AlertType))
 ACTIVE = ('open', 'acknowledged')
 HEARTBEAT_TIMEOUT = 45
 MONITOR_INTERVAL = 10
+BATTERY_LOW_PCT = 20
+BATTERY_SCAN_INTERVAL = 300
 monitor_health = {'last_success_at': None, 'error': False}
 
 
@@ -69,39 +72,38 @@ def heartbeat_condition(last_heartbeat, now):
     return (now - last_heartbeat).total_seconds() >= HEARTBEAT_TIMEOUT
 
 
-def episode(connection, *, branch_id, node_id, gateway_id, condition, metadata):
-    """Serializado por nodo, durable y transaccional junto con su bitácora."""
+def episode(connection, *, branch_id, node_id, gateway_id, condition, metadata,
+            alert_type, severity, message, recovered_message, key):
+    """Serializado por clave, durable y transaccional junto con su bitácora."""
     if condition is None:
         return
-    key = f'heartbeat:{node_id}'
     connection.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', (key,))
     existing = connection.execute(
         """SELECT id FROM alert WHERE branch_id=%s AND dedupe_key=%s
            AND status IN ('open','acknowledged') FOR UPDATE""",
         (branch_id, key)).fetchone()
     if condition and not existing:
-        message = 'No se recibió heartbeat del nodo durante al menos 45 segundos'
         row = connection.execute(
             """INSERT INTO alert(branch_id, alert_type, severity, node_id, gateway_id,
                  message, metadata, dedupe_key)
-               VALUES(%s,'node_offline','warning',%s,%s,%s,%s,%s) RETURNING id""",
-            (branch_id, node_id, gateway_id, message, Jsonb(metadata), key)).fetchone()
-        event = 'alert.opened'
+               VALUES(%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+            (branch_id, alert_type, severity, node_id, gateway_id, message,
+             Jsonb(metadata), key)).fetchone()
+        event, text = 'alert.opened', message
     elif not condition and existing:
-        # No se cierra por reconocimiento manual: solo por nueva presencia.
+        # No se cierra por reconocimiento manual: solo cuando la causa desaparece.
         row = existing
         connection.execute(
             """UPDATE alert SET status='resolved', resolved_at=NOW()
                WHERE branch_id=%s AND dedupe_key=%s AND status IN ('open','acknowledged')""",
             (branch_id, key))
-        message = 'Se volvió a recibir heartbeat del nodo'
-        event = 'alert.recovered'
+        event, text = 'alert.recovered', recovered_message
     else:
         return
     connection.execute(
         """INSERT INTO system_log(branch_id,node_id,gateway_id,category,severity,
              event_type,message,metadata) VALUES(%s,%s,%s,'alerts','info',%s,%s,%s)""",
-        (branch_id, node_id, gateway_id, event, message,
+        (branch_id, node_id, gateway_id, event, text,
          Jsonb({'alert_id': str(row['id']), **metadata})))
 
 
@@ -123,12 +125,50 @@ def scan_heartbeats(get_connection):
                     gateway_id=row['gateway_id'],
                     condition=heartbeat_condition(stamp, now),
                     metadata={'source': 'signed_node_heartbeat', 'node_name': row['name'],
-                              'last_heartbeat_at': stamp.isoformat() if stamp else None})
+                              'last_heartbeat_at': stamp.isoformat() if stamp else None},
+                    alert_type='node_offline', severity='warning',
+                    message='No se recibió heartbeat del nodo durante al menos 45 segundos',
+                    recovered_message='Se volvió a recibir heartbeat del nodo',
+                    key=f'heartbeat:{row["id"]}')
         connection.commit()
 
 
-async def monitor(get_connection, stop):
+def scan_batteries(get_connection, read_pct):
+    """Lee la batería de los nodos de aforo y abre/cierra su alerta <20 %."""
+    with get_connection() as connection:
+        rows = connection.execute(
+            """SELECT n.id,n.gateway_id,n.name,g.branch_id
+               FROM esp32_node n JOIN gateway g ON g.id=n.gateway_id
+               JOIN branch b ON b.id=g.branch_id
+               JOIN organization o ON o.id=b.organization_id
+               WHERE n.node_code IS NOT NULL AND n.registration_status='registered'
+                 AND n.node_type='access_counter'
+                 AND g.is_active AND b.is_active AND o.is_active
+               ORDER BY n.id FOR UPDATE OF n""").fetchall()
+        for row in rows:
+            try:
+                pct = read_pct(str(row['id']), row['branch_id'])
+            except Exception:
+                log.warning('No se pudo leer la batería del nodo %s', row['id'])
+                continue
+            if pct is None:
+                continue
+            connection.execute('UPDATE esp32_node SET battery_level_pct=%s WHERE id=%s',
+                               (pct, row['id']))
+            episode(connection, branch_id=row['branch_id'], node_id=row['id'],
+                    gateway_id=row['gateway_id'], condition=pct < BATTERY_LOW_PCT,
+                    metadata={'source': 'battery_telemetry', 'node_name': row['name'],
+                              'battery_pct': pct},
+                    alert_type='battery_low', severity='warning',
+                    message=f'Batería del nodo baja ({pct:.0f} %)',
+                    recovered_message='La batería del nodo volvió a un nivel normal',
+                    key=f'battery:{row["id"]}')
+        connection.commit()
+
+
+async def monitor(get_connection, stop, battery_reader=None):
     monitor_health.update(last_success_at=None, error=False)
+    last_battery = 0.0
     while not stop.is_set():
         try:
             await asyncio.to_thread(scan_heartbeats, get_connection)
@@ -136,6 +176,13 @@ async def monitor(get_connection, stop):
         except Exception:
             monitor_health['error'] = True
             log.exception('No se pudo evaluar la presencia de nodos para Alertas')
+        now = time.monotonic()
+        if battery_reader is not None and now - last_battery >= BATTERY_SCAN_INTERVAL:
+            last_battery = now
+            try:
+                await asyncio.to_thread(scan_batteries, get_connection, battery_reader)
+            except Exception:
+                log.exception('No se pudo evaluar la batería de los nodos para Alertas')
         try:
             await asyncio.wait_for(stop.wait(), MONITOR_INTERVAL)
         except asyncio.TimeoutError:

@@ -13,6 +13,7 @@ import asyncio
 import logging
 import time
 from datetime import datetime, timezone
+from decimal import Decimal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -76,7 +77,8 @@ class DeviceUpdate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     name: str = Field(min_length=1, max_length=120)
-    location: str = Field(min_length=1, max_length=160)
+    # El estante es una relación real; esta descripción histórica es opcional.
+    location: str | None = Field(default=None, min_length=1, max_length=160)
 
 
 class DeviceRegister(DeviceUpdate):
@@ -98,10 +100,22 @@ class LightTest(BaseModel):
 
 
 class ProductCreate(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(str_strip_whitespace=True, extra='forbid')
 
     sku: str = Field(min_length=1, max_length=80)
     name: str = Field(min_length=1, max_length=160)
+    sale_price: Decimal = Field(ge=0, max_digits=12, decimal_places=4)
+    supplier_ids: list[UUID] = Field(default_factory=list, max_length=1)
+
+
+class ProductUpdate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra='forbid')
+
+    sku: str | None = Field(default=None, min_length=1, max_length=80)
+    name: str | None = Field(default=None, min_length=1, max_length=160)
+    sale_price: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=4)
+    supplier_ids: list[UUID] | None = Field(default=None, max_length=1)
+    expected_updated_at: datetime
 
 
 class ShelfLink(BaseModel):
@@ -138,25 +152,17 @@ def require_branch(connection, branch_id: UUID, user):
     return branch
 
 
-def require_configured_shelf_products(connection, branch_id: UUID, shelf_id: UUID):
-    """Antes de enlazar una cámara, exige orientación y medidas de los productos de la repisa."""
+def require_shelf_products(connection, branch_id: UUID, shelf_id: UUID):
+    """Las zonas se asocian a productos; la ocupación no necesita sus medidas."""
     rows = connection.execute(
-        '''SELECT p.name, p.sku,
-                  spec.config_version > 0 AND spec.width_mm IS NOT NULL
-                      AND spec.height_mm IS NOT NULL AND spec.depth_mm IS NOT NULL
-                      AND spec.usual_orientation IS NOT NULL AS ready
+        '''SELECT p.name, p.sku
              FROM shelf_product sp
              JOIN product p ON p.id=sp.product_id AND p.is_active
-             LEFT JOIN product_physical_spec spec ON spec.product_id=p.id
             WHERE sp.shelf_id=%s AND sp.branch_id=%s
             ORDER BY p.name''',
         (shelf_id, branch_id)).fetchall()
     if not rows:
-        raise HTTPException(409, 'La repisa no tiene productos; agrega y configura al menos uno antes de vincular la cámara')
-    missing = [row for row in rows if not row['ready']]
-    if missing:
-        names = ', '.join(f"{row['name']} ({row['sku']})" for row in missing[:3])
-        raise HTTPException(409, 'Configura primero la orientación y las medidas físicas de: ' + names)
+        raise HTTPException(409, 'El estante no tiene productos; agrega al menos uno antes de vincular la cámara')
 
 
 def load_node(connection, branch_id: UUID, device_id: UUID, *, node_type=None, lock=False, candidate=False):
@@ -239,17 +245,64 @@ def serialize_light(row):
 
 
 def serialize_product(row):
-    product = {
+    return {
         'id': str(row['id']),
         'sku': row['sku'],
         'name': row['name'],
         'active': row['is_active'],
+        'sale_price': float(row['sale_price']) if row.get('sale_price') is not None else None,
+        'updated_at': iso(row.get('updated_at')),
     }
-    # Solo el catálogo consulta la configuración física del producto. Si la
-    # consulta no la trae, no se inventa un valor.
-    if 'physical_configured' in row:
-        product['physicalConfigured'] = bool(row['physical_configured'])
-    return product
+
+
+def product_suppliers(connection, product_id, organization_id):
+    return [{'id': str(row['id']), 'name': row['name'], 'active': row['is_active']}
+            for row in connection.execute(
+                '''SELECT s.id, s.name, s.is_active FROM supplier_product sp
+                   JOIN supplier s ON s.id=sp.supplier_id
+                   WHERE sp.product_id=%s AND s.organization_id=%s ORDER BY s.name, s.id''',
+                (product_id, organization_id)).fetchall()]
+
+
+def validate_product_suppliers(connection, supplier_ids, organization_id, existing=()):
+    # Un producto pertenece a un solo proveedor: quitar uno y poner otro se hace
+    # reemplazando la lista, nunca acumulando dueños.
+    if len(supplier_ids) > 1:
+        raise HTTPException(422, 'Un producto solo puede tener un proveedor')
+    if len(set(supplier_ids)) != len(supplier_ids):
+        raise HTTPException(422, 'Hay un proveedor repetido')
+    retained = set(existing)
+    for supplier_id in sorted(supplier_ids):
+        row = connection.execute(
+            '''SELECT id, is_active FROM supplier
+               WHERE id=%s AND organization_id=%s FOR SHARE''',
+            (supplier_id, organization_id)).fetchone()
+        if not row or (not row['is_active'] and str(supplier_id) not in retained):
+            raise HTTPException(404, 'Hay un proveedor que no está disponible en esta empresa')
+
+
+def save_product_suppliers(connection, product_id, supplier_ids):
+    # Solo cambia los enlaces de ESTE producto. Los retenidos conservan costo,
+    # SKU del proveedor y preferencia; no se reemplaza la cartera del proveedor.
+    connection.execute(
+        'DELETE FROM supplier_product WHERE product_id=%s AND NOT (supplier_id=ANY(%s::uuid[]))',
+        (product_id, supplier_ids))
+    for supplier_id in supplier_ids:
+        connection.execute(
+            '''INSERT INTO supplier_product(supplier_id, product_id) VALUES(%s,%s)
+               ON CONFLICT(supplier_id, product_id) DO NOTHING''',
+            (supplier_id, product_id))
+
+
+def load_catalog_product(connection, product_id, organization_id, lock=False):
+    row = connection.execute(
+        '''SELECT id, sku, name, sale_price, is_active, updated_at FROM product
+           WHERE id=%s AND organization_id=%s AND is_active'''
+        + (' FOR UPDATE' if lock else ''),
+        (product_id, organization_id)).fetchone()
+    if not row:
+        raise HTTPException(404, 'Producto no encontrado en esta empresa')
+    return row
 
 
 def serialize_shelf(row):
@@ -387,6 +440,7 @@ def create_router(current_user, get_connection, hub):
         with get_connection() as connection:
             require_branch(connection, branch_id, user)
             node = load_node(connection, branch_id, device_id, lock=True, candidate=True)
+            location = body.location if 'location' in body.model_fields_set else node.get('location')
             if body.gateway_id and node['rpi_identifier'] != body.gateway_id:
                 raise HTTPException(409, 'El dispositivo no pertenece al equipo seleccionado')
             if body.discovery_id:
@@ -399,7 +453,7 @@ def create_router(current_user, get_connection, hub):
                      registered_at=CASE WHEN node_code IS NULL THEN NOW() ELSE registered_at END,
                      registration_status='registered', updated_at=NOW()
                    WHERE id=%s RETURNING *''',
-                (body.name, body.location, code, device_id)).fetchone()
+                (body.name, location, code, device_id)).fetchone()
             connection.commit()
             updated = {**updated, 'rpi_identifier': node['rpi_identifier']}
         response.headers['Cache-Control'] = 'no-store'
@@ -411,10 +465,11 @@ def create_router(current_user, get_connection, hub):
         with get_connection() as connection:
             require_branch(connection, branch_id, user)
             node = load_node(connection, branch_id, device_id, lock=True)
+            location = body.location if 'location' in body.model_fields_set else node.get('location')
             updated = connection.execute(
                 '''UPDATE esp32_node SET name=%s, location=%s, updated_at=NOW()
                    WHERE id=%s RETURNING *''',
-                (body.name, body.location, device_id)).fetchone()
+                (body.name, location, device_id)).fetchone()
             record_change(connection, branch_id, user, 'device.updated',
                           node_id=device_id,
                           before={'name': node.get('name'), 'location': node.get('location')},
@@ -551,15 +606,8 @@ def create_router(current_user, get_connection, hub):
             term = (search or '').strip()
             pattern = f'%{term}%' if term else None
             rows = connection.execute(
-                '''SELECT p.id, p.sku, p.name, p.is_active,
-                          CASE WHEN spec.config_version > 0
-                                    AND spec.width_mm IS NOT NULL
-                                    AND spec.height_mm IS NOT NULL
-                                    AND spec.depth_mm IS NOT NULL
-                                    AND spec.usual_orientation IS NOT NULL
-                               THEN TRUE ELSE FALSE END AS physical_configured
+                '''SELECT p.id, p.sku, p.name, p.is_active, p.sale_price, p.updated_at
                      FROM product p
-                     LEFT JOIN product_physical_spec spec ON spec.product_id=p.id
                     WHERE p.organization_id=%s AND p.is_active
                       AND (%s::text IS NULL OR p.sku ILIKE %s OR p.name ILIKE %s)
                     ORDER BY p.name, p.sku LIMIT %s''',
@@ -578,18 +626,81 @@ def create_router(current_user, get_connection, hub):
                 (branch['organization_id'], body.sku)).fetchone()
             if existing:
                 raise HTTPException(409, 'Ya existe un producto con ese SKU')
+            validate_product_suppliers(connection, body.supplier_ids, branch['organization_id'])
             try:
                 product = connection.execute(
-                    '''INSERT INTO product(organization_id, sku, name)
-                       VALUES(%s, %s, %s)
-                       RETURNING id, sku, name, is_active''',
-                    (branch['organization_id'], body.sku, body.name)).fetchone()
+                    '''INSERT INTO product(organization_id, sku, name, sale_price)
+                       VALUES(%s, %s, %s, %s)
+                       RETURNING id, sku, name, sale_price, is_active, updated_at''',
+                    (branch['organization_id'], body.sku, body.name, body.sale_price)).fetchone()
+                if body.supplier_ids:
+                    save_product_suppliers(connection, product['id'], body.supplier_ids)
+                record_change(connection, branch_id, user, 'product.created',
+                              after={**serialize_product(product),
+                                     'supplier_ids': [str(id) for id in body.supplier_ids]})
                 connection.commit()
             except UniqueViolation:
                 connection.rollback()
                 raise HTTPException(409, 'Ya existe un producto con ese SKU') from None
         response.headers['Cache-Control'] = 'no-store'
         return serialize_product(product)
+
+    @router.get('/branches/{branch_id}/products/{product_id}')
+    def read_product(branch_id: UUID, product_id: UUID, response: Response,
+                     user=Depends(current_user)):
+        with get_connection() as connection:
+            branch = require_branch(connection, branch_id, user)
+            product = load_catalog_product(connection, product_id, branch['organization_id'])
+            suppliers = product_suppliers(connection, product_id, branch['organization_id'])
+        response.headers['Cache-Control'] = 'no-store'
+        return {**serialize_product(product), 'suppliers': suppliers}
+
+    @router.patch('/branches/{branch_id}/products/{product_id}')
+    def update_product(branch_id: UUID, product_id: UUID, body: ProductUpdate,
+                       response: Response, user=Depends(current_user)):
+        changes = body.model_dump(exclude_unset=True)
+        changes.pop('expected_updated_at', None)
+        if not changes or any(value is None for value in changes.values()):
+            raise HTTPException(422, 'Indica los datos que quieres cambiar, sin valores vacíos')
+        if body.expected_updated_at.tzinfo is None:
+            raise HTTPException(422, 'La fecha de actualización debe incluir zona horaria')
+        with get_connection() as connection:
+            branch = require_branch(connection, branch_id, user)
+            before = load_catalog_product(connection, product_id, branch['organization_id'], lock=True)
+            if before['updated_at'] != body.expected_updated_at:
+                raise HTTPException(409, 'El producto cambió. Ciérralo y vuelve a abrirlo antes de editar')
+            suppliers = product_suppliers(connection, product_id, branch['organization_id'])
+            supplier_ids = changes.pop('supplier_ids', None)
+            if supplier_ids is not None:
+                validate_product_suppliers(connection, supplier_ids, branch['organization_id'],
+                                           existing=[supplier['id'] for supplier in suppliers])
+            if 'sku' in changes:
+                duplicate = connection.execute(
+                    '''SELECT 1 FROM product WHERE organization_id=%s
+                       AND lower(sku)=lower(%s) AND id<>%s''',
+                    (branch['organization_id'], changes['sku'], product_id)).fetchone()
+                if duplicate:
+                    raise HTTPException(409, 'Ya existe un producto con ese SKU')
+            try:
+                # Solo nombres de campos validados por el modelo, nunca SQL del cliente.
+                assignments = ', '.join(f'{field}=%s' for field in changes)
+                updated = connection.execute(
+                    f'''UPDATE product SET {assignments + ', ' if assignments else ''}updated_at=clock_timestamp()
+                        WHERE id=%s AND organization_id=%s
+                        RETURNING id, sku, name, sale_price, is_active, updated_at''',
+                    (*changes.values(), product_id, branch['organization_id'])).fetchone()
+                if supplier_ids is not None:
+                    save_product_suppliers(connection, product_id, supplier_ids)
+                after_suppliers = product_suppliers(connection, product_id, branch['organization_id'])
+                record_change(connection, branch_id, user, 'product.updated',
+                              before={**serialize_product(before), 'suppliers': suppliers},
+                              after={**serialize_product(updated), 'suppliers': after_suppliers})
+                connection.commit()
+            except UniqueViolation:
+                connection.rollback()
+                raise HTTPException(409, 'Ya existe un producto con ese SKU') from None
+        response.headers['Cache-Control'] = 'no-store'
+        return {**serialize_product(updated), 'suppliers': after_suppliers}
 
     @router.get('/branches/{branch_id}/devices/{device_id}/shelf')
     def get_device_shelf(branch_id: UUID, device_id: UUID, response: Response,
@@ -627,7 +738,7 @@ def create_router(current_user, get_connection, hub):
                 (body.shelf_id, branch_id)).fetchone()
             if not shelf:
                 raise HTTPException(404, 'Estante no encontrado en esta sucursal')
-            require_configured_shelf_products(connection, branch_id, body.shelf_id)
+            require_shelf_products(connection, branch_id, body.shelf_id)
             current = connection.execute(
                 '''SELECT id, name FROM shelf
                    WHERE camera_node_id=%s AND branch_id=%s AND id<>%s''',
@@ -755,6 +866,8 @@ def create_router(current_user, get_connection, hub):
                 raise HTTPException(409, 'La luz tiene una guía activa; ciérrala antes de remapear')
             if light['led_index'] != body.channel:
                 raise HTTPException(422, 'La identidad física de la luz no puede cambiar')
+            if light['shelf_id'] != body.shelf_id:
+                raise HTTPException(409, 'Para mover la luz, usa Cambiar de estante en Estantes y confirma sus productos')
             shelf = shelf_in_branch(connection, branch_id, body.shelf_id)
             try:
                 updated = connection.execute(
@@ -1015,4 +1128,7 @@ def create_router(current_user, get_connection, hub):
         response.headers['Cache-Control'] = 'no-store'
         return {'confirmed': True, 'req_id': req_id}
 
+    # Importación local: device_moves reutiliza las comprobaciones de este módulo.
+    from .device_moves import create_router as create_moves_router
+    router.include_router(create_moves_router(current_user, get_connection))
     return router

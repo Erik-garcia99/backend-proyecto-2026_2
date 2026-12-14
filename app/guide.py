@@ -417,7 +417,7 @@ def create_router(current_user, get_connection, hub):
         with _connection() as connection:
             branch = require_branch_actor(connection, branch_id, user, admin=True)
             point = connection.execute(
-                '''SELECT gp.id, s.name AS shelf_name
+                '''SELECT gp.id, gp.shelf_id, s.name AS shelf_name
                      FROM led_guide_point gp
                      JOIN esp32_node n ON n.id=gp.node_id AND n.node_type='guide'
                      JOIN gateway g ON g.id=n.gateway_id AND g.is_active AND g.branch_id=%s
@@ -431,6 +431,12 @@ def create_router(current_user, get_connection, hub):
                 (body.product_id, branch['organization_id'])).fetchone()
             if not product:
                 raise HTTPException(404, 'Producto no encontrado en esta sucursal')
+            # La guía ilumina lo que está en su estante: un producto de otro
+            # estante no puede quedar asociado a esta luz.
+            if point['shelf_id'] and not connection.execute(
+                    'SELECT 1 FROM shelf_product WHERE shelf_id=%s AND product_id=%s',
+                    (point['shelf_id'], body.product_id)).fetchone():
+                raise HTTPException(409, 'El producto debe pertenecer al mismo estante que la luz de guía')
             current = connection.execute(
                 '''SELECT guide_point_id FROM guide_product_light
                     WHERE branch_id=%s AND product_id=%s''',

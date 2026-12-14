@@ -13,7 +13,13 @@ from .shelf_products import create_router as shelf_products_router
 from .store_maps import create_router as store_maps_router
 from .map_sheets import create_router as map_sheets_router
 from .physical_config import create_router as physical_config_router
+from .promotions import create_router as promotions_router
+from .favorites import create_router as favorites_router
+from .customer_promotion_preferences import create_router as customer_promotion_preferences_router
+from .customer_notifications import create_router as customer_notifications_router
 from .logs import create_router as logs_router
+from .branches import (create_router as branches_router, evaluate_branch_schedule,
+                       normalize_operating_days, parse_time_value, format_time_value)
 from .people import create_router as people_router
 from .roi_classification import (create_router as roi_classification_router,
                                  customer_availability as map_customer_availability)
@@ -28,8 +34,10 @@ from .guide import create_router as guide_router, create_gateway_router as guide
 from .rois import create_router as rois_router
 from .pos import PosError, create_router as pos_router, error_response as pos_error_response
 from .node_registration import make_router as node_router
-from .telemetry import (create_router as telemetry_router, read_occupancy, InfluxSettings, replace)
-from .registration_tokens import create_router as token_router, validate_branch_token, require_branch_access
+from .telemetry import (create_router as telemetry_router, read_occupancy, read_battery,
+                        InfluxSettings, replace)
+from .registration_tokens import create_router as token_router, require_branch_access
+from .gateway_registry import validate_gateway_token
 from .permissions import (can_approve_users, require_actor, require_branch_actor,
                           CUSTOMER, is_superuser, role)
 from .schemas import (BranchCreateRequest, BranchCreatedResponse, CustomerBranchItem, CustomerBranchesResponse,
@@ -37,7 +45,7 @@ from .schemas import (BranchCreateRequest, BranchCreatedResponse, CustomerBranch
                       CustomerPurchaseItem, CustomerPurchasesResponse,
                        CustomerRegisterRequest, CustomerShelfItem, CustomerShelvesResponse,
                       LoginRequest,
-                      LoginResponse, LogoutRequest, MessageResponse, NotificationPreferences,
+                      CustomerCodeResponse, LoginResponse, LogoutRequest, MessageResponse, NotificationPreferences,
                       NotificationPreferencesUpdate, PasswordChangeRequest, PendingUserResponse,
                       ProfileUpdateRequest, RefreshRequest, RefreshResponse,
                       RegisterRequest, RegisterResponse, UserResponse)
@@ -50,7 +58,15 @@ from .security import (create_access_token, decode_access_token, hash_password,
 ORG_WIDE_ROLES = frozenset({'owner', 'gerencia'})
 
 gateway_hub = GatewayHub(db.get_connection,
-    validate_token=lambda branch_id, digest: validate_branch_token(db.get_connection, branch_id, digest))
+    validate_token=lambda gateway_id, digest: validate_gateway_token(db.get_connection, gateway_id, digest))
+
+
+def read_node_battery(esp_id, branch_id):
+    """Lector de batería para el monitor de alertas; sin Influx configurado no inventa."""
+    try:
+        return read_battery(InfluxSettings.from_env(), branch_id, esp_id).battery_pct
+    except HTTPException:
+        return None
 
 @asynccontextmanager
 async def lifespan(_):
@@ -58,7 +74,7 @@ async def lifespan(_):
     try:
         await asyncio.to_thread(db.pool.wait, 30)
         stop_alerts = asyncio.Event()
-        alerts_task = asyncio.create_task(alerts_monitor(db.get_connection, stop_alerts))
+        alerts_task = asyncio.create_task(alerts_monitor(db.get_connection, stop_alerts, read_node_battery))
         stop_visual = asyncio.Event()
         visual_task = asyncio.create_task(
             visual_alerts_monitor(db.get_connection, stop_visual))
@@ -323,14 +339,36 @@ def change_password(request:PasswordChangeRequest,user=Depends(current_user)):
         connection.commit()
     return MessageResponse(message='Contraseña actualizada')
 
-@app.post('/organizations/{organization_id}/customer-code', response_model=MessageResponse)
+def _require_customer_code_manager(user, organization_id):
+    """Mismo permiso para consultar y renovar el código de clientes."""
+    if not (is_superuser(user) or (role(user) == 'owner' and str(user.get('organization_id')) == str(organization_id))):
+        raise HTTPException(403, 'No tienes permisos para esta acción')
+
+
+@app.get('/organizations/{organization_id}/customer-code', response_model=CustomerCodeResponse)
+def get_customer_code(organization_id: UUID, user=Depends(current_user)):
+    """Consulta el código vigente sin generar uno nuevo.
+
+    La organización guarda un solo código; la app lo muestra al abrir la
+    pantalla para que no parezca que desaparece al salir y volver a entrar.
+    """
+    _require_customer_code_manager(user, organization_id)
+    with db.get_connection() as connection:
+        org = connection.execute(
+            'SELECT customer_code FROM organization WHERE id=%s AND is_active', (organization_id,)).fetchone()
+    if not org:
+        raise HTTPException(404, 'Organización no encontrada o inactiva')
+    return CustomerCodeResponse(customer_code=org['customer_code'])
+
+
+@app.post('/organizations/{organization_id}/customer-code', response_model=CustomerCodeResponse)
 def set_customer_code(organization_id: UUID, user=Depends(current_user)):
     """Genera/asigna un código simple de organización para registro de clientes.
 
-    Solo owner/admin de la organización (o SUDO) pueden hacerlo.
+    Solo owner/admin de la organización (o SUDO) pueden hacerlo. Reemplaza el
+    código anterior; los clientes ya registrados no se ven afectados.
     """
-    if not (is_superuser(user) or (role(user) == 'owner' and str(user.get('organization_id')) == str(organization_id))):
-        raise HTTPException(403, 'No tienes permisos para esta acción')
+    _require_customer_code_manager(user, organization_id)
     code = 'ORG-' + uuid4().hex[:6].upper()
     with db.get_connection() as connection:
         org = connection.execute('SELECT id FROM organization WHERE id=%s AND is_active', (organization_id,)).fetchone()
@@ -344,7 +382,7 @@ def set_customer_code(organization_id: UUID, user=Depends(current_user)):
             code = 'ORG-' + uuid4().hex[:6].upper()
         connection.execute('UPDATE organization SET customer_code=%s WHERE id=%s', (code, organization_id))
         connection.commit()
-    return MessageResponse(message=f'Código de organización generado: {code}')
+    return CustomerCodeResponse(customer_code=code, message=f'Código de organización generado: {code}')
 
 @app.get('/auth/pending', response_model=list[PendingUserResponse])
 def pending_users(user=Depends(current_user)):
@@ -405,6 +443,16 @@ def update_preferences(request:NotificationPreferencesUpdate,user=Depends(curren
 @app.post('/branches',response_model=BranchCreatedResponse,status_code=201)
 def create_branch(request: BranchCreateRequest,response:Response,creator=Depends(current_user)):
     branch_token=generate_registration_token()
+    try:
+        open_t = format_time_value(parse_time_value(request.opening_time)) if request.opening_time else None
+        close_t = format_time_value(parse_time_value(request.closing_time)) if request.closing_time else None
+        days = normalize_operating_days(request.operating_days)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    if (open_t is None) != (close_t is None):
+        raise HTTPException(422, 'Debes indicar tanto la hora de apertura como la hora de cierre')
+    if open_t is not None and open_t == close_t:
+        raise HTTPException(422, 'La hora de apertura y cierre no pueden ser iguales')
     with db.get_connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute('''SELECT t.id,t.business_id FROM business_registration_token t
@@ -416,8 +464,11 @@ def create_branch(request: BranchCreateRequest,response:Response,creator=Depends
             if not creator['is_superuser'] and not (creator['role'].lower()=='owner' and creator['organization_id']==token['business_id']):
                 raise HTTPException(403,'Se requiere SUDO o OWNER de esta empresa')
             code='SUC-'+uuid4().hex[:8].upper()
-            cursor.execute('''INSERT INTO branch(organization_id,name,branch_code,address,timezone,business_category)
-                VALUES(%s,%s,%s,%s,%s,%s) RETURNING *''',(token['business_id'],request.name,code,request.address,request.timezone,request.category))
+            cursor.execute('''INSERT INTO branch(organization_id,name,branch_code,address,timezone,business_category,
+                    opening_time,closing_time,operating_days,max_capacity_people,phone,description)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *''',
+                (token['business_id'],request.name,code,request.address,request.timezone,request.category,
+                 open_t,close_t,days,request.max_capacity_people,request.phone or None,request.description or None))
             branch=cursor.fetchone()
             cursor.execute('''INSERT INTO organization_token(organization_id,branch_id,token_hash,token_prefix,created_by)
                 VALUES(%s,%s,%s,%s,%s)''',(branch['organization_id'],branch['id'],hash_registration_token(branch_token),branch_token[:8],creator['id']))
@@ -458,7 +509,11 @@ app.include_router(shelf_products_router(current_user, db.get_connection))
 app.include_router(store_maps_router(current_user, db.get_connection))
 app.include_router(map_sheets_router(current_user, db.get_connection))
 app.include_router(physical_config_router(current_user, db.get_connection))
+app.include_router(promotions_router(current_user, db.get_connection))
+app.include_router(customer_promotion_preferences_router(current_user, db.get_connection))
+app.include_router(customer_notifications_router(current_user, db.get_connection))
 app.include_router(logs_router(current_user, db.get_connection))
+app.include_router(branches_router(current_user, db.get_connection))
 app.include_router(people_router(current_user, db.get_connection))
 app.include_router(roi_classification_router(current_user, db.get_connection))
 app.include_router(pos_router(current_user, db.get_connection))
@@ -520,7 +575,9 @@ def customer_branches(page: int = Query(1, ge=1),
         query_params.extend([page_size, offset])
 
         rows = connection.execute(
-            f'''SELECT b.id, b.name, b.address, b.business_category, b.max_capacity_people
+            f'''SELECT b.id, b.name, b.address, b.business_category, b.max_capacity_people,
+                       b.timezone, b.opening_time, b.closing_time, b.operating_days,
+                       b.phone, b.description, b.is_temporarily_closed
                 FROM branch b
                 WHERE {where_sql}
                 ORDER BY b.name ASC
@@ -528,16 +585,27 @@ def customer_branches(page: int = Query(1, ge=1),
             tuple(query_params)
         ).fetchall()
 
-    items = [
-        CustomerBranchItem(
+    items = []
+    for r in rows:
+        sched = evaluate_branch_schedule(r)
+        items.append(CustomerBranchItem(
             id=str(r['id']),
             name=r['name'],
             address=r.get('address'),
             business_category=r.get('business_category'),
             max_capacity_people=r.get('max_capacity_people'),
-        )
-        for r in rows
-    ]
+            timezone=r.get('timezone'),
+            opening_time=sched['opening_time'],
+            closing_time=sched['closing_time'],
+            operating_days=sched['operating_days'],
+            phone=r.get('phone'),
+            description=r.get('description'),
+            is_temporarily_closed=sched['is_temporarily_closed'],
+            is_open=sched['is_open'],
+            is_online=(sched['is_open'] is not False),
+            schedule_status=sched['schedule_status'],
+            schedule_label=sched['schedule_label'],
+        ))
     return CustomerBranchesResponse(
         items=items,
         total=total,
@@ -567,13 +635,26 @@ def customer_products(branch_id: UUID,
                       category: str | None = Query(None, max_length=100),
                       page: int = Query(1, ge=1),
                       page_size: int = Query(20, ge=1, le=50),
-                      user=Depends(current_user)):
+                      user=Depends(current_user), response: Response = None,
+                      product_id: UUID | None = None):
+    if response is not None:
+        response.headers['Cache-Control'] = 'no-store'
+    return _customer_products(branch_id, q, category, page, page_size, user, product_id=product_id)
+
+
+def _customer_products(branch_id, q, category, page, page_size, user, favorites_user_id=None, product_id=None):
     with db.get_connection() as connection:
         branch = require_branch_actor(connection, branch_id, user, customer=True, staff=True, admin=True)
         org_id = branch['organization_id']
 
         params = [org_id]
         where_clauses = ['p.organization_id = %s', 'p.is_active = TRUE']
+        if product_id is not None:
+            where_clauses.append('p.id=%s')
+            params.append(product_id)
+        if favorites_user_id is not None:
+            where_clauses.append('EXISTS (SELECT 1 FROM customer_favorite f WHERE f.product_id=p.id AND f.user_id=%s)')
+            params.append(favorites_user_id)
 
         if q and q.strip():
             term = f'%{q.strip()}%'
@@ -642,6 +723,19 @@ def customer_products(branch_id: UUID,
             LIMIT %s OFFSET %s
         '''
         rows = connection.execute(query_sql, tuple(query_params)).fetchall()
+        # En el listado del cliente se usan sus propios favoritos; en la
+        # consulta del personal se usan los del cliente consultado.
+        favorite_owner = favorites_user_id
+        if favorite_owner is None and (user.get('role') or '').lower() == 'customer':
+            favorite_owner = user['id']
+        favorite_ids = set()
+        if favorite_owner is not None and rows:
+            favorite_ids = {str(row['product_id']) for row in connection.execute(
+                '''SELECT f.product_id FROM customer_favorite f
+                   JOIN product p ON p.id=f.product_id
+                   WHERE f.user_id=%s AND p.organization_id=%s
+                     AND f.product_id=ANY(%s)''',
+                (favorite_owner, org_id, [row['id'] for row in rows])).fetchall()}
 
     items = []
     for r in rows:
@@ -658,6 +752,7 @@ def customer_products(branch_id: UUID,
             shelf_name=r.get('shelf_name'),
             location_label=r.get('location_label'),
             has_guide=bool(r.get('has_guide')),
+            is_favorite=str(r['id']) in favorite_ids,
             availability=avail,
             availability_label=label
         ))
@@ -669,6 +764,9 @@ def customer_products(branch_id: UUID,
         page_size=page_size,
         total_pages=total_pages
     )
+
+
+app.include_router(favorites_router(current_user, db.get_connection, _customer_products))
 
 
 @app.get('/customer/branches/{branch_id}/shelves', response_model=CustomerShelvesResponse)
@@ -765,12 +863,26 @@ def customer_home(branch_id: UUID, user=Depends(current_user)):
     near_pct = float(branch.get('occupancy_near_pct') or 80.0)
     max_cap = branch.get('max_capacity_people')
     level = classify_occupancy(occupancy.occupancy, occupancy.status, max_cap, near_pct)
+    sched = evaluate_branch_schedule(branch)
     return CustomerHomeResponse(branch_id=str(branch['id']), branch_name=branch.get('name') or 'Sucursal',
                                occupancy=occupancy.occupancy, measured_at=occupancy.measured_at,
                                age_seconds=occupancy.age_seconds,
                                stale_after_seconds=occupancy.stale_after_seconds,
                                status=occupancy.status, has_catalog=True,
-                               occupancy_level=level, max_capacity_people=max_cap)
+                               occupancy_level=level, max_capacity_people=max_cap,
+                               address=branch.get('address'),
+                               business_category=branch.get('business_category'),
+                               timezone=branch.get('timezone'),
+                               opening_time=sched['opening_time'],
+                               closing_time=sched['closing_time'],
+                               operating_days=sched['operating_days'],
+                               phone=branch.get('phone'),
+                               description=branch.get('description'),
+                               is_temporarily_closed=sched['is_temporarily_closed'],
+                               is_open=sched['is_open'],
+                               is_online=(sched['is_open'] is not False),
+                               schedule_status=sched['schedule_status'],
+                               schedule_label=sched['schedule_label'])
 @app.get('/customer/purchases', response_model=CustomerPurchasesResponse)
 def customer_purchases(page: int = Query(1, ge=1),
                        page_size: int = Query(5, ge=1, le=20),

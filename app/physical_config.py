@@ -1,5 +1,4 @@
 """ME-2A: configuración cloud; no publica órdenes ni modifica calibración."""
-from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -7,15 +6,6 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .devices import require_branch
-
-
-class ProductSpec(BaseModel):
-    model_config = ConfigDict(extra='forbid', allow_inf_nan=False, strict=True)
-    base_version: int = Field(ge=0, strict=True)
-    width_mm: float = Field(gt=0, le=100000)
-    height_mm: float = Field(gt=0, le=100000)
-    depth_mm: float = Field(gt=0, le=100000)
-    usual_orientation: Literal['upright', 'sideways', 'flat']
 
 
 class RoiConfig(BaseModel):
@@ -45,7 +35,6 @@ class RoiConfig(BaseModel):
         return self
 
 
-SPEC_FIELDS = ('width_mm', 'height_mm', 'depth_mm', 'usual_orientation')
 ROI_FIELDS = tuple(name for name in RoiConfig.model_fields if name not in {'base_version', 'expected_product_id'})
 
 
@@ -78,42 +67,6 @@ def record(connection, branch_id, user, event, product_id, before, after, roi_id
 
 def create_router(current_user, get_connection):
     router = APIRouter(tags=['Physical configuration'])
-
-    @router.get('/branches/{branch_id}/products/{product_id}/physical-spec')
-    def get_spec(branch_id: UUID, product_id: UUID, response: Response, user=Depends(current_user)):
-        with get_connection() as connection:
-            product = product_in_branch(connection, branch_id, product_id, user)
-            spec = connection.execute(
-                'SELECT * FROM product_physical_spec WHERE product_id=%s', (product_id,)).fetchone()
-        response.headers['Cache-Control'] = 'no-store'
-        return {'product': product, 'spec': snapshot(spec or {}, SPEC_FIELDS, 'config_version'),
-                'application_status': 'not_integrated', 'scope': 'organization_product'}
-
-    @router.put('/branches/{branch_id}/products/{product_id}/physical-spec')
-    def save_spec(branch_id: UUID, product_id: UUID, body: ProductSpec,
-                  response: Response, user=Depends(current_user)):
-        with get_connection() as connection:
-            product_in_branch(connection, branch_id, product_id, user, lock=True)
-            old = connection.execute(
-                'SELECT * FROM product_physical_spec WHERE product_id=%s FOR UPDATE', (product_id,)).fetchone()
-            before = snapshot(old or {}, SPEC_FIELDS, 'config_version')
-            if body.base_version != before['version']:
-                raise HTTPException(409, 'Otra persona modificó las medidas; recarga antes de guardar')
-            row = connection.execute(
-                """INSERT INTO product_physical_spec
-                     (product_id,width_mm,height_mm,depth_mm,usual_orientation,config_version)
-                   VALUES(%s,%s,%s,%s,%s,1)
-                   ON CONFLICT(product_id) DO UPDATE SET width_mm=EXCLUDED.width_mm,
-                     height_mm=EXCLUDED.height_mm,depth_mm=EXCLUDED.depth_mm,
-                     usual_orientation=EXCLUDED.usual_orientation,
-                     config_version=product_physical_spec.config_version+1,updated_at=NOW()
-                   RETURNING *""", (product_id, body.width_mm, body.height_mm,
-                                     body.depth_mm, body.usual_orientation)).fetchone()
-            after = snapshot(row, SPEC_FIELDS, 'config_version')
-            record(connection, branch_id, user, 'product.physical_spec_saved', product_id, before, after)
-            connection.commit()
-        response.headers['Cache-Control'] = 'no-store'
-        return {'spec': after, 'application_status': 'not_integrated'}
 
     @router.get('/branches/{branch_id}/products/{product_id}/roi-configs')
     def list_configs(branch_id: UUID, product_id: UUID, response: Response, user=Depends(current_user)):

@@ -81,6 +81,7 @@ class CatalogBase(unittest.TestCase):
             devices, 'require_branch', return_value={'id': BRANCH, 'organization_id': ORG}
         ).start()
         self.addCleanup(patch.stopall)
+        patch.object(devices, 'record_change').start()
 
     def client(self, connection):
         @contextmanager
@@ -149,8 +150,7 @@ class ProductTests(CatalogBase):
         self.assertEqual(shelf['guideNodeCount'], 1)
 
     def test_lists_active_products_of_the_organization_with_search(self):
-        connection = FakeConnection(
-            lambda sql, params: result(rows=[product_row(physical_configured=False)]))
+        connection = FakeConnection(lambda sql, params: result(rows=[product_row()]))
         response = self.client(connection).get(
             f'/branches/{BRANCH}/products?search= leche &limit=5')
 
@@ -160,20 +160,20 @@ class ProductTests(CatalogBase):
             'sku': 'SKU-1',
             'name': 'Leche entera',
             'active': True,
-            'physicalConfigured': False,
+            'sale_price': None,
+            'updated_at': None,
         }])
         _, params = connection.calls[-1]
         self.assertEqual(params, (ORG, '%leche%', '%leche%', '%leche%', 5))
 
-    def test_catalogo_indica_si_el_producto_ya_tiene_medidas(self):
-        rows = [product_row(physical_configured=True), product_row(physical_configured=False)]
-        connection = FakeConnection(lambda sql, params: result(rows=rows))
+    def test_catalogo_no_consulta_medidas_del_producto(self):
+        connection = FakeConnection(lambda sql, params: result(rows=[product_row()]))
         response = self.client(connection).get(f'/branches/{BRANCH}/products')
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual([item['physicalConfigured'] for item in response.json()], [True, False])
+        self.assertNotIn('physicalConfigured', response.json()[0])
         query = connection.calls[-1][0]
-        self.assertIn('product_physical_spec', query, 'El catálogo debe consultar las medidas guardadas')
+        self.assertNotIn('product_physical_spec', query)
 
     def test_blank_search_does_not_filter(self):
         connection = FakeConnection(lambda sql, params: result(rows=[]))
@@ -195,18 +195,18 @@ class ProductTests(CatalogBase):
         connection = FakeConnection(handler)
         response = self.client(connection).post(
             f'/branches/{BRANCH}/products',
-            json={'sku': '  SKU-9  ', 'name': '  Producto nuevo  '})
+            json={'sku': '  SKU-9  ', 'name': '  Producto nuevo  ', 'sale_price': '19.95'})
 
         self.assertEqual(response.status_code, 201)
         self.assertEqual(response.json()['sku'], 'SKU-9')
         self.assertEqual(connection.commits, 1)
         insert = next(item for item in connection.calls if item[0].startswith('INSERT INTO product'))
-        self.assertEqual(insert[1], (ORG, 'SKU-9', 'Producto nuevo'))
+        self.assertEqual(tuple(map(str, insert[1])), (str(ORG), 'SKU-9', 'Producto nuevo', '19.95'))
 
     def test_rejects_duplicate_sku_without_inserting(self):
         connection = FakeConnection(lambda sql, params: result(row={'?column?': 1}))
         response = self.client(connection).post(
-            f'/branches/{BRANCH}/products', json={'sku': 'SKU-1', 'name': 'Otra'})
+            f'/branches/{BRANCH}/products', json={'sku': 'SKU-1', 'name': 'Otra', 'sale_price': 12})
 
         self.assertEqual(response.status_code, 409)
         self.assertIn('SKU', response.json()['detail'])
@@ -220,7 +220,7 @@ class ProductTests(CatalogBase):
 
         connection = FakeConnection(handler)
         response = self.client(connection).post(
-            f'/branches/{BRANCH}/products', json={'sku': 'SKU-1', 'name': 'Otra'})
+            f'/branches/{BRANCH}/products', json={'sku': 'SKU-1', 'name': 'Otra', 'sale_price': 12})
 
         self.assertEqual(response.status_code, 409)
         self.assertEqual(connection.rollbacks, 1)
@@ -233,7 +233,7 @@ class ProductTests(CatalogBase):
         for body in ({'sku': '   ', 'name': 'Producto'},
                      {'sku': 'SKU', 'name': '   '},
                      {'sku': 'x' * 81, 'name': 'Producto'}):
-            self.assertEqual(client.post(f'/branches/{BRANCH}/products', json=body).status_code, 422)
+            self.assertEqual(client.post(f'/branches/{BRANCH}/products', json={**body, 'sale_price': 12}).status_code, 422)
         self.assertFalse(connection.calls)
 
     def test_limit_is_bounded(self):
@@ -419,5 +419,5 @@ class AccessTests(unittest.TestCase):
             raise AssertionError(sql)
 
         response = self.client(FakeConnection(handler)).post(
-            f'/branches/{BRANCH}/products', json={'sku': 'SKU', 'name': 'Producto'})
+            f'/branches/{BRANCH}/products', json={'sku': 'SKU', 'name': 'Producto', 'sale_price': 12})
         self.assertEqual(response.status_code, 403)

@@ -135,6 +135,7 @@ class PeopleEndpointTests(unittest.TestCase):
         for suffix in ('employees', 'customers', 'suppliers'):
             self.assertIn(f'/branches/{{branch_id}}/{suffix}', paths)
         self.assertIn('/branches/{branch_id}/customers/{user_id}/purchases', paths)
+        self.assertIn('/branches/{branch_id}/employees/{user_id}/reset-password', paths)
         self.assertIn('/branches/{branch_id}/suppliers/{supplier_id}/products', paths)
 
     def test_create_employee_hashes_password_and_logs_change(self):
@@ -153,6 +154,36 @@ class PeopleEndpointTests(unittest.TestCase):
         self.assertTrue(any('employee.created' in (params or ())
                             for _, params in self.connection.executed))
         self.assertEqual(self.connection.commits, 1)
+
+    def test_reset_password_hashes_revokes_sessions_and_logs(self):
+        response = self.client.post(f'/branches/{BRANCH}/employees/{EMP}/reset-password',
+                                    json={'new_password': 'ClaveNueva123'})
+        self.assertEqual(response.status_code, 200, response.text)
+        updates = [params for sql, params in self.connection.executed
+                   if 'UPDATE "user" SET password_hash' in sql]
+        self.assertEqual(len(updates), 1)
+        self.assertTrue(verify_password('ClaveNueva123', updates[0][0]))
+        self.assertTrue(any('UPDATE auth_session SET revoked_at' in sql
+                            for sql, _ in self.connection.executed))
+        self.assertTrue(any('employee.password.reset' in (params or ())
+                            for _, params in self.connection.executed))
+        self.assertEqual(self.connection.commits, 1)
+
+    def test_reset_password_is_limited_to_owner_sudo_and_rrhh(self):
+        for role in ('manager', 'gerencia', 'employee', 'staff', 'customer'):
+            self.user.update(role=role, is_superuser=False)
+            self.connection = FakeConnection()
+            response = self.client.post(f'/branches/{BRANCH}/employees/{EMP}/reset-password',
+                                        json={'new_password': 'ClaveNueva123'})
+            self.assertEqual(response.status_code, 403, response.text)
+            self.assertEqual(self.connection.executed, [])
+        self.user.update(role='rh', is_superuser=False)
+        self.connection = FakeConnection()
+        self.assertEqual(self.client.post(f'/branches/{BRANCH}/employees/{EMP}/reset-password',
+                                          json={'new_password': 'ClaveNueva123'}).status_code, 200)
+        self.user.update(role='employee', is_superuser=True)
+        self.assertEqual(self.client.post(f'/branches/{BRANCH}/employees/{EMP}/reset-password',
+                                          json={'new_password': 'ClaveNueva123'}).status_code, 200)
 
     def test_manager_creates_pending_and_owner_creates_active(self):
         self.user.update(role='manager', is_superuser=False)
@@ -303,6 +334,16 @@ class PeopleEndpointTests(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
         self.assertFalse(any('DELETE FROM supplier_product' in sql
                              for sql, _ in failing.executed), 'No borra si la validación falla')
+
+    def test_supplier_cannot_take_a_product_already_assigned_elsewhere(self):
+        other_supplier = UUID('33333333-9999-4999-8999-999999999999')
+        self.connection.supplier_products = [{'supplier_id': other_supplier}]
+        response = self.client.put(f'/branches/{BRANCH}/suppliers/{SUPPLIER}/products',
+                                   json={'products': [{'product_id': str(PRODUCT)}]})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertFalse(any('DELETE FROM supplier_product' in ' '.join(sql.split())
+                             for sql, _ in self.connection.executed), 'No borra la lista del proveedor ante el conflicto')
+        self.assertEqual(self.connection.commits, 0)
 
     def test_supplier_soft_delete_preserves_history(self):
         response = self.client.delete(f'/branches/{BRANCH}/suppliers/{SUPPLIER}')

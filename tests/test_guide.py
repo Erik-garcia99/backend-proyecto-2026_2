@@ -20,6 +20,7 @@ NODE = UUID('55555555-5555-4555-8555-555555555555')
 GATEWAY = UUID('66666666-6666-4666-8666-666666666666')
 CUSTOMER = UUID('77777777-7777-4777-8777-777777777777')
 OWNER = UUID('88888888-8888-4888-8888-888888888888')
+SHELF = UUID('99999999-9999-4999-8999-999999999999')
 RPI = 'rpi-guia-01'
 NOW = datetime.now(timezone.utc)
 
@@ -55,6 +56,7 @@ class FakeConnection:
         self.association = None
         self.active_light = False
         self.token_valid = True
+        self.product_in_shelf = True
 
     def execute(self, sql, params=None):
         params = params or ()
@@ -97,8 +99,10 @@ class FakeConnection:
             return FakeCursor(rows=[{'product_id': value} for value in self.occupants])
         if 'SELECT 1 FROM led_guide_request' in sql and 'guide_point_id=%s' in sql:
             return FakeCursor({'exists': 1} if self.active_light else None)
+        if 'FROM shelf_product' in sql:
+            return FakeCursor({'exists': 1} if self.product_in_shelf else None)
         if 'FROM led_guide_point gp' in sql:
-            return FakeCursor({'id': POINT, 'shelf_name': 'Estante 3'})
+            return FakeCursor({'id': POINT, 'shelf_id': SHELF, 'shelf_name': 'Estante 3'})
         if 'FROM product' in sql and 'is_active' in sql:
             return FakeCursor({'id': PRODUCT, 'name': 'Agua', 'sku': 'SKU-1'})
         if 'INSERT INTO guide_product_light' in sql:
@@ -428,6 +432,12 @@ class GuideApiTests(unittest.TestCase):
     def test_product_on_another_led_is_not_silently_moved(self):
         self.connection.association = {'guide_point_id': NODE}
         self.assertEqual(self._assign().status_code, 409)
+
+    def test_product_from_another_shelf_is_rejected(self):
+        self.connection.product_in_shelf = False
+        self.assertEqual(self._assign().status_code, 409)
+        self.assertFalse(any('INSERT INTO guide_product_light' in sql
+                             for sql, _ in self.connection.calls))
 
     def test_same_association_is_idempotent(self):
         self.connection.association = {'guide_point_id': POINT}

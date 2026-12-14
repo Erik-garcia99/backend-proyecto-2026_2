@@ -158,6 +158,19 @@ class CustomerHomeTests(unittest.TestCase):
         response = self.client.get('/customer/branches', headers={'Authorization': 'Bearer fake'})
         self.assertEqual(response.status_code, 403)
 
+    def test_notice_product_filter_uses_id_not_a_name_search(self):
+        self.auth_header()
+        product_id = UUID(int=99)
+        connection = FakeConnection(results=[
+            [{'id': BRANCH, 'organization_id': ORG}], {'total': 0}, []])
+        with self.use_connection(connection):
+            response = self.client.get(f'/customer/branches/{BRANCH}/products?product_id={product_id}')
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['items'], [])
+        count_sql, args = next((sql, args) for sql, args in connection.executed if 'COUNT(*)' in sql)
+        self.assertIn('p.id=%s', count_sql)
+        self.assertEqual(args, (ORG, product_id))
+
     def test_customer_branches_rejects_inactive_organization(self):
         self.auth_header()
         connection = FakeConnection(results=[None])  # org not found or inactive
