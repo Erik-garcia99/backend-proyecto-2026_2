@@ -226,7 +226,7 @@ Si usas el `Dockerfile` tal cual, arranca en el puerto 8000; para que Railway en
 uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
 ```
 
-> ⚠️ **Requisito crítico: un solo worker.** El hub WebSocket de gateways y el estado de búsqueda de hardware viven en memoria del proceso. Con varios workers las conexiones se fragmentan y los comandos (como la guía LED) no llegan al gateway correcto.
+> 	⚠️ **Requisito crítico: un solo worker.** El hub WebSocket de gateways y el estado de búsqueda de hardware viven en memoria del proceso. Con varios workers las conexiones se fragmentan y los comandos (como la guía LED) no llegan al gateway correcto.
 
 ### 5. Verificación
 
