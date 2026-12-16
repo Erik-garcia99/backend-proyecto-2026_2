@@ -12,8 +12,8 @@ from fastapi.testclient import TestClient
 
 from app.telemetry import (InfluxSettings, can_read_branch, create_router, flux_query,
                            influxql_query, parse_flux, parse_influxql, read_battery,
-                           read_battery_history, read_occupancy, read_occupancy_history,
-                           read_temperature)
+                           read_battery_history, read_humidity, read_occupancy,
+                           read_occupancy_history, read_temperature)
 
 BRANCH = UUID('11111111-1111-4111-8111-111111111111')
 OTHER_BRANCH = UUID('22222222-2222-4222-8222-222222222222')
@@ -100,6 +100,21 @@ class InfluxTests(unittest.TestCase):
         data, _ = self.read_with_response(httpx.Response(200, text=csv_point(timestamp, 0)))
         self.assertEqual(data.temperature_c, 0)
         self.assertEqual(data.status, 'ok')
+
+    def test_humidity_uses_its_own_measurement(self):
+        timestamp = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+        data, requests = self.read_with_response(
+            httpx.Response(200, text=csv_point(timestamp, 81.5)), reader=read_humidity)
+        self.assertEqual(data.humidity_pct, 81.5)
+        self.assertEqual(data.status, 'ok')
+        self.assertIn('humidity', requests[0].content.decode())
+
+    def test_humidity_out_of_range_is_rejected(self):
+        timestamp = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+        with self.assertRaises(HTTPException) as raised:
+            self.read_with_response(
+                httpx.Response(200, text=csv_point(timestamp, 140)), reader=read_humidity)
+        self.assertEqual(raised.exception.status_code, 502)
 
     def test_provider_failures_do_not_leak_secrets(self):
         for provider_status, status in [(401, 503), (403, 503), (429, 503), (400, 502), (500, 502), (302, 502)]:

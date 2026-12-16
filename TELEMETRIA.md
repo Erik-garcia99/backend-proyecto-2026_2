@@ -1,11 +1,13 @@
-# Temperatura: ESP32 → Raspberry → InfluxDB Cloud → API → app
+# Ambiente (temperatura y humedad): ESP32 → Raspberry → InfluxDB Cloud → API → app
 
 > Aforo del radar LD2450: ver [`TELEMETRIA_AFORO.md`](TELEMETRIA_AFORO.md).
 > Comparte el mismo flujo RPI → InfluxDB → API, con measurement `occupancy`.
 
 La Raspberry sigue escribiendo como hasta ahora. La API **solo lee** InfluxDB y
-la tarjeta Temperatura de Inicio consulta la API cada 15 s mientras está activa.
-No se modifican firmware, MQTT ni el esquema de PostgreSQL.
+la tarjeta de ambiente consulta la API cada 15 s mientras está activa. El monitor
+de alertas abre un episodio `environment` cuando la temperatura supera 40 °C o
+la humedad supera 80 % (F-05). No se modifican firmware, MQTT ni el esquema de
+PostgreSQL.
 
 > **Registro obligatorio:** la API solo consulta puntos cuyo tag `esp_id`
 > pertenezca a un nodo confirmado (`node_code` no nulo y
@@ -35,7 +37,10 @@ En Data Explorer, o en el código de escritura de la Raspberry, identifica:
 1. Bucket; organización para v2 o base de datos mapeada al bucket para v3.
 2. Measurement (nombre de la serie/tabla).
 3. Campo numérico de temperatura, en **grados Celsius**.
-4. Tag que identifica la sucursal. Su valor debe coincidir exactamente con el
+4. Measurement y campo de **humedad** (porcentaje). La API usa por defecto
+   `humidity` y `value`; si tus datos usan otros nombres, configúralos sin
+   renombrar el bucket.
+5. Tag que identifica la sucursal. Su valor debe coincidir exactamente con el
    UUID de `branch.id` en PostgreSQL.
 
 Ejemplo **ilustrativo**, no se presupone que tu Raspberry use estos nombres:
@@ -89,8 +94,10 @@ En **proyecto → servicio del backend → Variables**, añade:
 | `INFLUXDB_VERSION` | `2` o `3`, según la consola |
 | `INFLUXDB_URL` | URL base HTTPS de tu región, sin ruta `/api/...` ni parámetros |
 | `INFLUXDB_TOKEN` | Token exclusivo de lectura |
-| `INFLUXDB_MEASUREMENT` | Measurement/tabla exacta |
+| `INFLUXDB_MEASUREMENT` | Measurement/tabla exacta de temperatura |
 | `INFLUXDB_TEMPERATURE_FIELD` | Nombre exacto del campo numérico en °C |
+| `INFLUXDB_HUMIDITY_MEASUREMENT` | Opcional: `humidity`; measurement de humedad |
+| `INFLUXDB_HUMIDITY_FIELD` | Opcional: `value`; campo numérico de humedad (%) |
 | `INFLUXDB_BRANCH_TAG` | Tag cuyo valor es el UUID de sucursal |
 | `INFLUXDB_ORG` | Solo v2: nombre o ID de organización |
 | `INFLUXDB_BUCKET` | Solo v2: nombre del bucket |
@@ -99,6 +106,8 @@ En **proyecto → servicio del backend → Variables**, añade:
 | `INFLUXDB_LOOKBACK_HOURS` | Opcional: `24` (entre 1 y 168 horas) |
 | `INFLUXDB_STALE_SECONDS` | Opcional: `90` (entre 30 y 86400 segundos) |
 | `INFLUXDB_TIMEOUT_SECONDS` | Opcional: `10` (entre 1 y 12 segundos) |
+| `ENVIRONMENT_TEMP_MAX_C` | Opcional: `40`; umbral estricto de temperatura (F-05) |
+| `ENVIRONMENT_HUMIDITY_MAX_PCT` | Opcional: `80`; umbral estricto de humedad (F-05) |
 
 Conserva las variables actuales `DATABASE_URL` y `JWT_SECRET`.
 Aplica los cambios y redespliega el backend para instalar dependencias y tomar
@@ -122,6 +131,8 @@ Ambos exigen `Authorization: Bearer <sesión de la app>`:
 - `GET /branches/{branch_id}/telemetry/temperature/latest`: lectura más reciente
   de temperatura en la ventana configurada. No promedia sensores; si hay varios
   en la sucursal devuelve el más reciente.
+- `GET /branches/{branch_id}/telemetry/humidity/latest`: lectura más reciente de
+  humedad relativa (0–100 %). Un valor fuera de ese rango se rechaza con `502`.
 
 Empleado/usuario asignado: solo su sucursal; propietario: las de su organización;
 SUDO: todas. Se comprueban permisos antes de consultar InfluxDB.
@@ -178,13 +189,24 @@ ni `INFLUXDB_BRANCH_TAG=branch_id`: ya coinciden con los datos reales.
 
 ## Alcance y pruebas
 
-Se implementa la visualización de **temperatura del sensor instalado** (modelo
-por confirmar: DHT11/DHT22 u otro), no humedad,
-históricos, alertas push, LWT ni monitoreo de conexión del sensor.
-Una lectura vieja no demuestra por sí sola que un nodo esté desconectado.
-F-07 del PDF menciona **DHT22 y humedad**: esta integración parcial no implica
-cumplir todo ese requerimiento. En la app el rojo se activa desde 35 °C (umbral
-visual elegido); F-07 indica alerta por encima de 40 °C.
+Se implementa la visualización de **temperatura y humedad** del sensor instalado
+(DHT11/DHT22) y la alerta de ambiente de F-05:
+
+- Lectura cada 15 s (dentro del límite de ≤30 s) en el nodo de aforo y
+  publicación MQTT de `temperature` y `humidity`.
+- Almacenamiento en InfluxDB y consulta por API de ambas magnitudes.
+- Monitor de alertas cada 60 s: abre un episodio `environment` con severidad
+  `critical` si la temperatura supera 40 °C, o `warning` si solo la humedad
+  supera 80 %. Cierra el episodio cuando ambas vuelven al rango.
+- Sin lectura fresca no se abre ni se cierra nada: una lectura vieja no demuestra
+  por sí sola que el nodo esté desconectado.
+- Los umbrales se cambian con `ENVIRONMENT_TEMP_MAX_C` y
+  `ENVIRONMENT_HUMIDITY_MAX_PCT` sin recompilar.
+
+No se implementan alertas push del sistema operativo ni históricos de ambiente en
+la app. La alerta se consulta en la bandeja de Alertas del personal. En la app el
+rojo visual de temperatura se activa desde 35 °C (umbral de presentación); la
+alerta formal usa 40 °C.
 Se siguen los criterios de secretos fuera de Git y acceso autorizado (SEC-08,
 SEC-12, SEC-14, SEC-15, SEC-16), sin auditar el resto del sistema.
 
@@ -193,5 +215,8 @@ python -m unittest discover -s tests -v
 ```
 
 Las pruebas simulan InfluxDB y la base de datos; no usan credenciales reales.
-Para cerrar la verificación de punta a punta, configura tus variables, confirma
-el tag de sucursal y compara una lectura de Data Explorer con la app.
+`tests/test_environment_alerts.py` cubre umbrales, apertura, no duplicación,
+cierre, lecturas viejas y fallos del lector; `tests/test_environment_reader.py`
+comprueba que una magnitud vieja no se use aunque la otra esté fresca. Para
+cerrar la verificación de punta a punta, configura tus variables, confirma los
+tags de sucursal y compara una lectura de Data Explorer con la app.

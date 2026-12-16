@@ -62,6 +62,8 @@ class InfluxSettings:
     occupancy_measurement: str = 'occupancy'
     occupancy_field: str = 'value'
     occupancy_stale_seconds: int = 20
+    humidity_measurement: str = 'humidity'
+    humidity_field: str = 'value'
     node_ids: tuple | None = None
     roi_id: str | None = None
     roi_config_version: int | None = None
@@ -95,9 +97,14 @@ class InfluxSettings:
             raise HTTPException(503, 'Revisa los límites de tiempo de INFLUXDB en el backend') from None
         occupancy_measurement = os.getenv('INFLUXDB_OCCUPANCY_MEASUREMENT', 'occupancy').strip()
         occupancy_field = os.getenv('INFLUXDB_OCCUPANCY_FIELD', 'value').strip()
+        humidity_measurement = os.getenv('INFLUXDB_HUMIDITY_MEASUREMENT', 'humidity').strip()
+        humidity_field = os.getenv('INFLUXDB_HUMIDITY_FIELD', 'value').strip()
         if (not occupancy_measurement or not occupancy_field
                 or any(c in occupancy_measurement + occupancy_field for c in '\r\n')):
             raise HTTPException(503, 'Revisa INFLUXDB_OCCUPANCY_MEASUREMENT e INFLUXDB_OCCUPANCY_FIELD')
+        if (not humidity_measurement or not humidity_field
+                or any(c in humidity_measurement + humidity_field for c in '\r\n')):
+            raise HTTPException(503, 'Revisa INFLUXDB_HUMIDITY_MEASUREMENT e INFLUXDB_HUMIDITY_FIELD')
         return cls(version=values['VERSION'], url=values['URL'].rstrip('/'), token=values['TOKEN'],
                    measurement=values['MEASUREMENT'], temperature_field=values['TEMPERATURE_FIELD'],
                    branch_tag=values['BRANCH_TAG'], org=os.getenv('INFLUXDB_ORG', '').strip(),
@@ -107,12 +114,23 @@ class InfluxSettings:
                    lookback_hours=lookback, stale_seconds=stale, timeout_seconds=timeout,
                    occupancy_measurement=occupancy_measurement,
                    occupancy_field=occupancy_field,
-                   occupancy_stale_seconds=occupancy_stale)
+                   occupancy_stale_seconds=occupancy_stale,
+                   humidity_measurement=humidity_measurement,
+                   humidity_field=humidity_field)
 
 
 class TemperatureResponse(BaseModel):
     branch_id: UUID
     temperature_c: float | None
+    measured_at: datetime | None
+    age_seconds: int | None
+    stale_after_seconds: int
+    status: Literal['ok', 'stale', 'no_data']
+
+
+class HumidityResponse(BaseModel):
+    branch_id: UUID
+    humidity_pct: float | None
     measured_at: datetime | None
     age_seconds: int | None
     stale_after_seconds: int
@@ -533,6 +551,19 @@ def read_temperature(settings, branch_id):
                                stale_after_seconds=settings.stale_seconds, status=status)
 
 
+def read_humidity(settings, branch_id):
+    point = _fetch_point(settings, branch_id, settings.humidity_measurement,
+                         settings.humidity_field, 'humidity_pct')
+    if point is not None and not 0 <= point[1] <= 100:
+        raise HTTPException(502, 'InfluxDB devolvió una humedad inválida')
+    measured_at = point[0] if point else None
+    age, status = _age_and_status(measured_at, settings.stale_seconds)
+    return HumidityResponse(branch_id=branch_id,
+                            humidity_pct=float(point[1]) if point else None,
+                            measured_at=measured_at, age_seconds=age,
+                            stale_after_seconds=settings.stale_seconds, status=status)
+
+
 def read_occupancy(settings, branch_id):
     point = _fetch_point(settings, branch_id, settings.occupancy_measurement,
                          settings.occupancy_field, 'occupancy')
@@ -763,6 +794,12 @@ def create_router(current_user, get_connection):
         authorized_branch(branch_id, user)
         response.headers['Cache-Control'] = 'no-store'
         return read_temperature(registered_settings(branch_id), branch_id)
+
+    @router.get('/branches/{branch_id}/telemetry/humidity/latest', response_model=HumidityResponse)
+    def latest_humidity(branch_id: UUID, response: Response, user=Depends(current_user)):
+        authorized_branch(branch_id, user)
+        response.headers['Cache-Control'] = 'no-store'
+        return read_humidity(registered_settings(branch_id), branch_id)
 
     @router.get('/branches/{branch_id}/telemetry/occupancy/latest', response_model=OccupancyResponse)
     def latest_occupancy(branch_id: UUID, response: Response, user=Depends(current_user)):

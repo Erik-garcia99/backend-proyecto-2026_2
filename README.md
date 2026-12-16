@@ -60,7 +60,7 @@ app/
 ├── devices.py               # Administración de nodos ESP32
 ├── device_moves.py          # Movimiento de nodos entre sucursales
 ├── guide.py                 # Guía lumínica de repisa
-├── telemetry.py             # Lectura de InfluxDB (aforo, temperatura, batería)
+├── telemetry.py             # Lectura de InfluxDB (aforo, temperatura, humedad, batería)
 ├── rois.py                  # Regiones de interés de estantes
 ├── roi_classification.py    # Clasificación de ocupación visual
 ├── occupancy_profile.py     # Perfil de ocupación
@@ -96,7 +96,9 @@ Los endpoints de autenticación base viven en `main.py`; el resto se monta como 
 
 ### Variables de entorno (`.env`)
 
-Crea `.env` en la raíz de este directorio (está ignorado por git; **nunca lo subas**):
+Crea `.env` en la raíz de este directorio (está ignorado por git; **nunca lo subas**).
+La plantilla [`.env.example`](.env.example) contiene todas las claves con valores
+de ejemplo y sí se versiona porque no incluye secretos.
 
 ```bash
 # Obligatorias
@@ -119,6 +121,12 @@ INFLUXDB_ORG="tu_organizacion"     # v2
 INFLUXDB_BUCKET="tu_bucket"        # v2
 INFLUXDB_DATABASE="selfiq"         # v3 (mapeo DBRP)
 INFLUXDB_RETENTION_POLICY="autogen" # v3, opcional
+
+# Humedad y alertas de ambiente (F-05)
+INFLUXDB_HUMIDITY_MEASUREMENT="humidity"
+INFLUXDB_HUMIDITY_FIELD="value"
+ENVIRONMENT_TEMP_MAX_C=40
+ENVIRONMENT_HUMIDITY_MAX_PCT=80
 ```
 
 `DATABASE_URL` y `JWT_SECRET` son obligatorias al arrancar. Las variables de InfluxDB se validan cuando se consulta telemetría.
@@ -215,6 +223,8 @@ En el servicio: **Variables → New Variable** (o `railway variables --set CLAVE
 | `REFRESH_TOKEN_EXPIRE_DAYS` | No | Duración del refresh token (por defecto 30). |
 | `CUSTOMER_ORGANIZATION_SLUG` | No | Organización por defecto para autorregistro de clientes. |
 | `INFLUXDB_*` | No | Solo si se usa telemetría (mismas variables de la sección local). |
+| `ENVIRONMENT_TEMP_MAX_C` | No | Umbral estricto de temperatura para la alerta F-05 (por defecto 40 °C). |
+| `ENVIRONMENT_HUMIDITY_MAX_PCT` | No | Umbral estricto de humedad para la alerta F-05 (por defecto 80 %). |
 
 `PORT` la inyecta Railway automáticamente; no la definas.
 

@@ -1,10 +1,13 @@
 """Bandeja Must. Nunca interpreta ausencia de lecturas como agotado.
 
-Solo el monitor de heartbeat produce episodios en esta entrega. Los demás
-productores necesitan contratos de ingestión propios, no escrituras desde la UI.
+Productores activos: heartbeat firmado de nodos (F-26), batería baja (F-27) y
+ambiente fuera de rango (F-05). Los datos de ambiente se leen de InfluxDB; si no
+hay lectura fresca no se abre ni se cierra ningún episodio.
 """
 import asyncio
 import logging
+import math
+import os
 import time
 from datetime import datetime, timezone
 from typing import Literal, get_args
@@ -23,6 +26,24 @@ MONITOR_INTERVAL = 10
 BATTERY_LOW_PCT = 20
 BATTERY_SCAN_INTERVAL = 300
 monitor_health = {'last_success_at': None, 'error': False}
+
+# Ambiente (F-05): umbrales configurables por variable de entorno.
+ENVIRONMENT_SCAN_INTERVAL = 60
+environment_health = {'last_success_at': None, 'error': False}
+environment_enabled = False
+
+
+def _env_number(name, default):
+    """Lee un umbral numérico sin tumbar el servicio por un valor inválido."""
+    try:
+        value = float(os.getenv(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+    return value if math.isfinite(value) else float(default)
+
+
+ENVIRONMENT_TEMP_MAX_C = _env_number('ENVIRONMENT_TEMP_MAX_C', 40)
+ENVIRONMENT_HUMIDITY_MAX_PCT = _env_number('ENVIRONMENT_HUMIDITY_MAX_PCT', 80)
 
 
 def staff_branch(connection, branch_id, user):
@@ -166,9 +187,74 @@ def scan_batteries(get_connection, read_pct):
         connection.commit()
 
 
-async def monitor(get_connection, stop, battery_reader=None):
+def environment_exceeded(temperature_c, humidity_pct,
+                         temp_max=ENVIRONMENT_TEMP_MAX_C,
+                         humidity_max=ENVIRONMENT_HUMIDITY_MAX_PCT):
+    """Variables fuera de rango. Los umbrales son estrictos (>), no inclusivos."""
+    exceeded = []
+    if temperature_c is not None and temperature_c > temp_max:
+        exceeded.append('temperature')
+    if humidity_pct is not None and humidity_pct > humidity_max:
+        exceeded.append('humidity')
+    return exceeded
+
+
+def scan_environment(get_connection, read_environment):
+    """Abre o cierra el episodio de ambiente de cada sucursal con lectura fresca."""
+    with get_connection() as connection:
+        rows = connection.execute(
+            """SELECT DISTINCT ON (b.id) b.id AS branch_id, n.id AS node_id, n.gateway_id
+               FROM branch b
+               JOIN organization o ON o.id=b.organization_id
+               JOIN gateway g ON g.branch_id=b.id AND g.is_active
+               JOIN esp32_node n ON n.gateway_id=g.id
+               WHERE b.is_active AND o.is_active
+                 AND n.node_code IS NOT NULL AND n.registration_status='registered'
+                 AND n.node_type IN ('access_counter','environment')
+               ORDER BY b.id, n.created_at""").fetchall()
+        for row in rows:
+            try:
+                reading = read_environment(str(row['branch_id']))
+            except Exception:
+                log.warning('No se pudo leer el ambiente de la sucursal %s', row['branch_id'])
+                continue
+            if not reading or reading.get('status') != 'ok':
+                # Sin lectura fresca no se abre ni se cierra nada.
+                continue
+            temperature = reading.get('temperature_c')
+            humidity = reading.get('humidity_pct')
+            exceeded = environment_exceeded(temperature, humidity)
+            measured_at = reading.get('measured_at')
+            metadata = {
+                'source': 'environment_monitor',
+                'temperature_c': temperature,
+                'humidity_pct': humidity,
+                'measured_at': measured_at.isoformat() if measured_at else None,
+                'thresholds': {'temperature_c': ENVIRONMENT_TEMP_MAX_C,
+                               'humidity_pct': ENVIRONMENT_HUMIDITY_MAX_PCT},
+            }
+            details = []
+            if 'temperature' in exceeded:
+                details.append(f'{temperature:.1f} °C')
+            if 'humidity' in exceeded:
+                details.append(f'{humidity:.1f} % de humedad')
+            episode(connection, branch_id=row['branch_id'], node_id=row['node_id'],
+                    gateway_id=row['gateway_id'], condition=bool(details),
+                    metadata=metadata, alert_type='environment',
+                    severity='critical' if 'temperature' in exceeded else 'warning',
+                    message='Ambiente fuera de rango: ' + ' y '.join(details),
+                    recovered_message='Temperatura y humedad volvieron a un rango normal',
+                    key=f'environment:{row["branch_id"]}')
+        connection.commit()
+
+
+async def monitor(get_connection, stop, battery_reader=None, environment_reader=None):
+    global environment_enabled
     monitor_health.update(last_success_at=None, error=False)
+    environment_enabled = environment_reader is not None
+    environment_health.update(last_success_at=None, error=False)
     last_battery = 0.0
+    last_environment = 0.0
     while not stop.is_set():
         try:
             await asyncio.to_thread(scan_heartbeats, get_connection)
@@ -183,6 +269,14 @@ async def monitor(get_connection, stop, battery_reader=None):
                 await asyncio.to_thread(scan_batteries, get_connection, battery_reader)
             except Exception:
                 log.exception('No se pudo evaluar la batería de los nodos para Alertas')
+        if environment_reader is not None and now - last_environment >= ENVIRONMENT_SCAN_INTERVAL:
+            last_environment = now
+            try:
+                await asyncio.to_thread(scan_environment, get_connection, environment_reader)
+                environment_health.update(last_success_at=datetime.now(timezone.utc), error=False)
+            except Exception:
+                environment_health['error'] = True
+                log.exception('No se pudo evaluar el ambiente para Alertas')
         try:
             await asyncio.wait_for(stop.wait(), MONITOR_INTERVAL)
         except asyncio.TimeoutError:
@@ -255,17 +349,20 @@ def create_router(current_user, get_connection):
                     ORDER BY triggered_at DESC,id DESC LIMIT %s OFFSET %s""",
                 tuple(args + [limit + 1, offset])).fetchall()
         response.headers['Cache-Control'] = 'no-store'
-        # Salud de ambos productores: heartbeat y visual de F-18 (stock).
+        # Salud de los productores: heartbeat, visual de F-18 y ambiente de F-05.
         from . import visual_alerts
+        sources = {
+            'node_offline': 'signed_heartbeat_monitor',
+            'stock_low': 'roi_state_monitor',
+            'stock_empty': 'roi_state_monitor',
+            'environment': 'environment_monitor' if environment_enabled else 'not_connected',
+        }
+        sources.update({name: 'not_connected' for name in TYPES if name not in sources})
         return {'items': rows[:limit], 'has_more': len(rows) > limit,
                 'monitor': dict(monitor_health),
                 'visual_monitor': dict(visual_alerts.monitor_health),
-                'sources': {
-                    'node_offline': 'signed_heartbeat_monitor',
-                    'stock_low': 'roi_state_monitor',
-                    'stock_empty': 'roi_state_monitor',
-                    **{name: 'not_connected' for name in TYPES
-                       if name not in ('node_offline', 'stock_low', 'stock_empty')}}}
+                'environment_monitor': dict(environment_health),
+                'sources': sources}
 
     @router.get('/branches/{branch_id}/alerts/{alert_id}')
     def detail(branch_id: UUID, alert_id: UUID, response: Response, user=Depends(current_user)):

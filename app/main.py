@@ -35,7 +35,7 @@ from .rois import create_router as rois_router
 from .pos import PosError, create_router as pos_router, error_response as pos_error_response
 from .node_registration import make_router as node_router
 from .telemetry import (create_router as telemetry_router, read_occupancy, read_battery,
-                        InfluxSettings, replace)
+                        read_temperature, read_humidity, InfluxSettings, replace)
 from .registration_tokens import create_router as token_router, require_branch_access
 from .gateway_registry import validate_gateway_token
 from .permissions import (can_approve_users, require_actor, require_branch_actor,
@@ -68,13 +68,53 @@ def read_node_battery(esp_id, branch_id):
     except HTTPException:
         return None
 
+
+def read_node_environment(branch_id):
+    """Lector de ambiente (DHT22) para el monitor de alertas (F-05).
+
+    Devuelve ``None`` si InfluxDB no está configurado o la sucursal no tiene
+    nodos registrados. El estado se deriva de la antigüedad de cada lectura:
+    con datos viejos el monitor no abre ni cierra episodios.
+    """
+    try:
+        with db.get_connection() as connection:
+            nodes = connection.execute(
+                '''SELECT n.id FROM esp32_node n
+                   JOIN gateway g ON g.id=n.gateway_id
+                   WHERE g.branch_id=%s AND g.is_active AND n.node_code IS NOT NULL
+                     AND n.registration_status='registered' ''', (branch_id,)).fetchall()
+        if not nodes:
+            return None
+        settings = replace(InfluxSettings.from_env(),
+                           node_ids=tuple(str(node['id']) for node in nodes))
+        temperature = read_temperature(settings, branch_id)
+        humidity = read_humidity(settings, branch_id)
+    except HTTPException:
+        return None
+    stamps = [stamp for stamp in (temperature.measured_at, humidity.measured_at) if stamp]
+    if not stamps:
+        return {'temperature_c': None, 'humidity_pct': None,
+                'measured_at': None, 'status': 'no_data'}
+    # Solo se usan las magnitudes frescas: una lectura vieja no debe disparar
+    # ni cerrar una alerta aunque la otra magnitud sí esté al día.
+    temperature_c = temperature.temperature_c if temperature.status == 'ok' else None
+    humidity_pct = humidity.humidity_pct if humidity.status == 'ok' else None
+    if temperature_c is None and humidity_pct is None:
+        return {'temperature_c': None, 'humidity_pct': None,
+                'measured_at': max(stamps), 'status': 'stale'}
+    return {'temperature_c': temperature_c,
+            'humidity_pct': humidity_pct,
+            'measured_at': max(stamps),
+            'status': 'ok'}
+
 @asynccontextmanager
 async def lifespan(_):
     db.pool.open()
     try:
         await asyncio.to_thread(db.pool.wait, 30)
         stop_alerts = asyncio.Event()
-        alerts_task = asyncio.create_task(alerts_monitor(db.get_connection, stop_alerts, read_node_battery))
+        alerts_task = asyncio.create_task(alerts_monitor(
+            db.get_connection, stop_alerts, read_node_battery, read_node_environment))
         stop_visual = asyncio.Event()
         visual_task = asyncio.create_task(
             visual_alerts_monitor(db.get_connection, stop_visual))
