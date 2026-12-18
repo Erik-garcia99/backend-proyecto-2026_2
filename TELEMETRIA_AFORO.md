@@ -1,7 +1,8 @@
 # Aforo: LD2450 → ESP32 → MQTT → RPI → InfluxDB → API
 
-Esta integración publica el **aforo instantáneo** (personas dentro de la zona de
-la puerta) y lo expone al backend. El frontend queda para la siguiente fase.
+Esta integración publica el **aforo acumulado por cruces de entrada/salida**
+y lo expone al backend y a la app móvil. No es el número de objetivos visibles
+instantáneamente en la zona de la puerta.
 
 ## Flujo
 
@@ -20,9 +21,10 @@ InfluxDB autoriza el nodo contra el backend: solo las altas confirmadas (con
 
 ## 1. ESP32
 
-Cada `LD2450_TELEMETRY_INTERVAL_MS` (2000 ms por defecto, en `ld2450.h`) publica
-una muestra aunque el valor no cambie. Así el backend distingue "sigue en 0" de
-"el nodo se cayó" usando `age_seconds`.
+Cada `MQTT_RETRY_INTERVAL_MS` (30000 ms por defecto, en `mqtt_lib.h`) toma
+los contadores actuales y publica el reporte aunque el valor no cambie. Así el
+backend distingue "sigue en 0" de "el nodo dejó de reportar" usando `age_seconds`.
+Esto no comprueba por sí solo la salud del UART del radar.
 
 - Topic: `selfiq/<branch_id>/<esp_id>/capacity_atmosphere/telemetry`
 - Payload:
@@ -36,12 +38,16 @@ una muestra aunque el valor no cambie. Así el backend distingue "sigue en 0" de
 }
 ```
 
-`data.value` es `ld2450_occupancy()`: conteo estable `0..3` dentro de la ROI,
-con debounce de 5 frames (~0.5 s). No es un contador acumulado; es el aforo
-actual. Entradas/salidas acumuladas requieren el tracker con cruce de línea.
+`data.value` es `ld2450_occupancy()`: el aforo acumulado mediante el tracker de
+cruce de línea, limitado a `0..255` al reportarlo. El radar detecta hasta tres
+objetivos simultáneos, no un máximo de tres personas acumuladas. El conteo local
+continúa en cada trama; no espera al reporte de 30 s.
 
-Para cambiar la frecuencia, edita `LD2450_TELEMETRY_INTERVAL_MS`. Ten en cuenta
-F-05: el conteo debe reflejarse en <= 2 s, así que no conviene subirlo de 2000 ms.
+La cadencia de 30 s fue elegida para este despliegue; no cumple la meta histórica
+de visualización en <= 2 s de F-05. La app móvil consulta cada 30 s en primer
+plano; los ciclos independientes pueden sumar alrededor de un minuto más red y
+sincronización. Las muestras periódicas conservan el último valor pendiente;
+los eventos de cruce tienen una cola RAM separada de 64 espacios hasta ACK.
 
 ## 2. RPI → InfluxDB
 
@@ -69,10 +75,11 @@ valores, que coinciden con lo que escribe la RPI:
 | --- | --- |
 | `INFLUXDB_OCCUPANCY_MEASUREMENT` | `occupancy` |
 | `INFLUXDB_OCCUPANCY_FIELD` | `value` |
-| `INFLUXDB_OCCUPANCY_STALE_SECONDS` | `20` |
+| `INFLUXDB_OCCUPANCY_STALE_SECONDS` | `90` |
 
-`20` s equivale a 10 muestras perdidas a 2 s. Si la última lectura es más vieja,
-el estado pasa a `stale`.
+Una lectura de 90 s o más pasa a `stale`. Este margen permite el envío de 30 s y
+la sincronización del gateway. Si Railway ya fija esta variable explícitamente
+en `20`, cambiarla a `90`: el valor del entorno prevalece sobre el predeterminado.
 
 ### Endpoint
 
@@ -86,7 +93,7 @@ temperatura).
   "occupancy": 2,
   "measured_at": "2026-10-28T20:15:04.250000Z",
   "age_seconds": 3,
-  "stale_after_seconds": 20,
+  "stale_after_seconds": 90,
   "status": "ok"
 }
 ```

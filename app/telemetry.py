@@ -61,7 +61,7 @@ class InfluxSettings:
     timeout_seconds: int = 10
     occupancy_measurement: str = 'occupancy'
     occupancy_field: str = 'value'
-    occupancy_stale_seconds: int = 20
+    occupancy_stale_seconds: int = 90
     humidity_measurement: str = 'humidity'
     humidity_field: str = 'value'
     node_ids: tuple | None = None
@@ -88,7 +88,7 @@ class InfluxSettings:
             lookback = int(os.getenv('INFLUXDB_LOOKBACK_HOURS', '24'))
             stale = int(os.getenv('INFLUXDB_STALE_SECONDS', '90'))
             timeout = int(os.getenv('INFLUXDB_TIMEOUT_SECONDS', '10'))
-            occupancy_stale = int(os.getenv('INFLUXDB_OCCUPANCY_STALE_SECONDS', '20'))
+            occupancy_stale = int(os.getenv('INFLUXDB_OCCUPANCY_STALE_SECONDS', '90'))
             if not (1 <= lookback <= 168 and 30 <= stale <= 86400 and 1 <= timeout <= 12):
                 raise ValueError
             if not 5 <= occupancy_stale <= 86400:

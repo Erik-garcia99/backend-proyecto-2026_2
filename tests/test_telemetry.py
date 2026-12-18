@@ -149,22 +149,38 @@ class InfluxTests(unittest.TestCase):
             httpx.Response(200, text=csv_point(timestamp, 2)), reader=read_occupancy)
         self.assertEqual(data.occupancy, 2)
         self.assertEqual(data.status, 'ok')
-        self.assertEqual(data.stale_after_seconds, 20)
+        self.assertEqual(data.stale_after_seconds, 90)
         body = requests[0].content.decode()
         self.assertIn('"occupancy"', body)
         self.assertIn('"value"', body)
         self.assertIn(str(BRANCH), body)
 
-    def test_occupancy_zero_is_valid_and_stale_uses_20_seconds(self):
+    def test_occupancy_zero_is_valid_and_stale_uses_90_seconds(self):
         recent = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
         data, _ = self.read_with_response(
             httpx.Response(200, text=csv_point(recent, 0)), reader=read_occupancy)
         self.assertEqual(data.occupancy, 0)
         self.assertEqual(data.status, 'ok')
-        old = (datetime.now(timezone.utc) - timedelta(seconds=25)).isoformat()
+        within_reporting_window = (datetime.now(timezone.utc) - timedelta(seconds=45)).isoformat()
+        data, _ = self.read_with_response(
+            httpx.Response(200, text=csv_point(within_reporting_window, 2)), reader=read_occupancy)
+        self.assertEqual(data.status, 'ok')
+        old = (datetime.now(timezone.utc) - timedelta(seconds=95)).isoformat()
         data, _ = self.read_with_response(
             httpx.Response(200, text=csv_point(old, 1)), reader=read_occupancy)
         self.assertEqual(data.status, 'stale')
+
+    def test_occupancy_stale_env_default_and_override(self):
+        env = {
+            'INFLUXDB_VERSION': '2', 'INFLUXDB_URL': 'https://example.influxdata.com',
+            'INFLUXDB_TOKEN': 'test-only', 'INFLUXDB_MEASUREMENT': 'temperature',
+            'INFLUXDB_TEMPERATURE_FIELD': 'value', 'INFLUXDB_BRANCH_TAG': 'branch_id',
+            'INFLUXDB_ORG': 'org', 'INFLUXDB_BUCKET': 'iot',
+        }
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(InfluxSettings.from_env().occupancy_stale_seconds, 90)
+            os.environ['INFLUXDB_OCCUPANCY_STALE_SECONDS'] = '120'
+            self.assertEqual(InfluxSettings.from_env().occupancy_stale_seconds, 120)
 
     def test_occupancy_empty_and_invalid_values(self):
         data, _ = self.read_with_response(httpx.Response(200, text=''), reader=read_occupancy)
