@@ -20,7 +20,8 @@ SEVERITIES = ('info', 'warning', 'critical')
 
 
 def record_change(connection, branch_id, user, event_type, *, node_id=None,
-                  before=None, after=None, message='Cambio guardado en el sistema'):
+                  before=None, after=None, message='Cambio guardado en el sistema',
+                  application_status='not_integrated'):
     """Registro S-11: quién cambió qué, con estado anterior y nuevo."""
     connection.execute(
         """INSERT INTO system_log(branch_id,user_id,node_id,category,severity,
@@ -28,7 +29,7 @@ def record_change(connection, branch_id, user, event_type, *, node_id=None,
            VALUES(%s,%s,%s,'configuration','info',%s,%s,%s)""",
         (branch_id, user['id'], node_id, event_type, message,
          Jsonb({'before': before, 'after': after,
-                'application_status': 'not_integrated'})))
+                'application_status': application_status})))
 
 
 def _serialize(row):

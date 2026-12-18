@@ -28,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .registration_tokens import require_branch_access
 from .logs import record_change
 from .permissions import require_branch_actor
+from .telemetry import read_device_readings
 
 LIGHT_LIMIT = 8
 DISCOVERY_TIMEOUT_SECONDS = 120
@@ -84,6 +85,11 @@ class DeviceUpdate(BaseModel):
 class DeviceRegister(DeviceUpdate):
     discovery_id: str | None = Field(default=None, max_length=64)
     gateway_id: str | None = Field(default=None, max_length=64)
+
+
+class OccupancyAdjustment(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    occupancy: int = Field(strict=True, ge=0, le=100)
 
 
 class LightPayload(BaseModel):
@@ -413,18 +419,27 @@ def create_router(current_user, get_connection, hub):
         with get_connection() as connection:
             require_branch(connection, branch_id, user)
             node = load_node(connection, branch_id, device_id)
-            occupancy = connection.execute(
-                '''SELECT current_count, recorded_at FROM occupancy_snapshot
-                   WHERE node_id=%s ORDER BY recorded_at DESC LIMIT 1''',
-                (device_id,)).fetchone()
-            environment = connection.execute(
-                '''SELECT er.temperature_c, er.humidity_pct, er.recorded_at
-                   FROM environment_reading er
-                   JOIN esp32_node n ON n.id=er.node_id
-                   JOIN gateway g ON g.id=n.gateway_id
-                   WHERE g.branch_id=%s ORDER BY er.recorded_at DESC LIMIT 1''',
-                (branch_id,)).fetchone()
+            live_readings = node['node_type'] in {'access_counter', 'environment'}
+            if live_readings:
+                occupancy = environment = None
+            else:
+                occupancy = connection.execute(
+                    '''SELECT current_count, recorded_at FROM occupancy_snapshot
+                       WHERE node_id=%s ORDER BY recorded_at DESC LIMIT 1''',
+                    (device_id,)).fetchone()
+                environment = connection.execute(
+                    '''SELECT er.temperature_c, er.humidity_pct, er.recorded_at
+                       FROM environment_reading er
+                       JOIN esp32_node n ON n.id=er.node_id
+                       JOIN gateway g ON g.id=n.gateway_id
+                       WHERE g.branch_id=%s ORDER BY er.recorded_at DESC LIMIT 1''',
+                    (branch_id,)).fetchone()
         response.headers['Cache-Control'] = 'no-store'
+        if live_readings:
+            # Authorization complete: no PostgreSQL connection held during cloud I/O.
+            readings = read_device_readings(
+                branch_id, device_id, include_occupancy=node['node_type'] == 'access_counter')
+            return {**serialize_device(node), 'readings': readings}
         readings = {
             'occupancy': occupancy['current_count'] if occupancy else None,
             'temperature': float(environment['temperature_c']) if environment else None,
@@ -433,6 +448,34 @@ def create_router(current_user, get_connection, hub):
                 max((row['recorded_at'] for row in (occupancy, environment) if row), default=None)),
         }
         return {**serialize_device(node), 'readings': readings}
+
+    @router.post('/branches/{branch_id}/devices/{device_id}/occupancy/adjust')
+    async def adjust_occupancy(branch_id: UUID, device_id: UUID, body: OccupancyAdjustment,
+                               response: Response, user=Depends(current_user)):
+        with get_connection() as connection:
+            require_branch_actor(connection, branch_id, user, admin=True)
+            node = load_node(connection, branch_id, device_id, node_type='access_counter')
+        req_id = str(uuid4())
+        result = await hub.send(node['rpi_identifier'], 'aforo.adjust', payload={
+            'branch_id': str(branch_id), 'node_id': str(device_id),
+            'req_id': req_id, 'occupancy': body.occupancy}, timeout=30)
+        data = result.get('data') if isinstance(result, dict) else None
+        if (not isinstance(data, dict) or result.get('ok') is not True
+                or data.get('applied') is not True or data.get('req_id') != req_id
+                or data.get('node_id') != str(device_id)
+                or type(data.get('occupancy')) is not int
+                or data['occupancy'] != body.occupancy):
+            raise HTTPException(409, 'El ESP32 no confirmó el ajuste. Consulta el aforo antes de repetir.')
+        with get_connection() as connection:
+            record_change(connection, branch_id, user, 'device.occupancy.adjusted',
+                          node_id=device_id,
+                          after={'occupancy': body.occupancy, 'req_id': req_id},
+                          message='Aforo ajustado y confirmado por el ESP32',
+                          application_status='applied')
+            connection.commit()
+        response.headers['Cache-Control'] = 'no-store'
+        return {'id': str(device_id), 'node_id': str(device_id), 'req_id': req_id,
+                'applied': True, 'occupancy': body.occupancy}
 
     @router.post('/branches/{branch_id}/devices/{device_id}/register')
     def register_device(branch_id: UUID, device_id: UUID, body: DeviceRegister,

@@ -505,6 +505,33 @@ def _fetch_point_by_esp(settings, esp_id, measurement, field='value'):
         raise HTTPException(502, 'No se pudo consultar InfluxDB; revisa versión, esquema y configuración') from None
 
 
+def read_device_readings(branch_id, device_id, *, include_occupancy=True):
+    """Live values for one authorized device, never another node's readings."""
+    result = {'occupancy': None, 'temperature': None, 'humidity': None,
+              'measuredAt': None, 'statuses': {}, 'errors': {}}
+    try:
+        settings = replace(InfluxSettings.from_env(), node_ids=(str(device_id),))
+    except HTTPException:
+        result['errors']['telemetry'] = 'No se pudo consultar la telemetría del equipo.'
+        return result
+    readers = [('temperature', read_temperature, 'temperature_c'),
+               ('humidity', read_humidity, 'humidity_pct')]
+    if include_occupancy:
+        readers.insert(0, ('occupancy', read_occupancy, 'occupancy'))
+    stamps = []
+    for key, reader, attribute in readers:
+        try:
+            reading = reader(settings, branch_id)
+            result[key] = getattr(reading, attribute)
+            result['statuses'][key] = reading.status
+            if reading.measured_at:
+                stamps.append(reading.measured_at)
+        except HTTPException:
+            result['errors'][key] = 'No se pudo actualizar esta lectura.'
+    result['measuredAt'] = max(stamps).isoformat() if stamps else None
+    return result
+
+
 def read_health(settings, esp_id):
     measurements = {'fps': 'cam_fps', 'heap': 'cam_heap', 'fails': 'cam_fails',
                     'uptime_s': 'cam_uptime', 'profile': 'cam_profile'}
