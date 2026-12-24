@@ -491,6 +491,22 @@ class ApplyTests(RoiBase):
         self.assertEqual(response.json()['detail'], 'invalid_bbox')
         self.assertEqual(connection.commits, 0)
 
+    def test_version_conflict_never_marks_applied(self):
+        for reply in (
+            {'ok': False, 'error': 'version_conflict'},
+            {'ok': True, 'data': {'ok': False, 'error': 'version_conflict'}},
+        ):
+            with self.subTest(reply=reply):
+                self.hub.send.return_value = reply
+                connection = FakeConnection(self.handler())
+                response = self.client(connection).post(
+                    f'/branches/{BRANCH}/shelves/{SHELF}/rois/apply',
+                    json={'version': 3})
+                self.assertEqual(response.status_code, 409)
+                self.assertIn('reconciliar', response.json()['detail'])
+                self.assertEqual(connection.commits, 0)
+                self.assertFalse(any(sql.startswith('UPDATE') for sql, _ in connection.calls))
+
     def test_node_without_ack_is_gateway_timeout(self):
         self.hub.send.return_value = {
             'ok': True, 'data': {'ok': False, 'error': 'timeout esperando ACK'}}

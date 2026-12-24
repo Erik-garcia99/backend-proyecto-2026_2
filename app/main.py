@@ -620,7 +620,7 @@ def customer_branches(page: int = Query(1, ge=1),
                        b.phone, b.description, b.is_temporarily_closed
                 FROM branch b
                 WHERE {where_sql}
-                ORDER BY b.name ASC
+                ORDER BY b.created_at ASC, b.id ASC
                 LIMIT %s OFFSET %s''',
             tuple(query_params)
         ).fetchall()

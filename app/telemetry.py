@@ -751,7 +751,7 @@ def create_router(current_user, get_connection):
                 FROM branch b
                 JOIN organization o ON o.id=b.organization_id
                 WHERE b.is_active AND o.is_active AND (%s OR (b.organization_id=%s
-                    AND (%s OR b.id=%s))) ORDER BY b.name,b.id''',
+                    AND (%s OR b.id=%s))) ORDER BY b.created_at ASC,b.id ASC''',
                 (user['is_superuser'], user['organization_id'], user['role'].lower() in {'owner', 'gerencia'},
                  user['branch_id'])).fetchall()
         response.headers['Cache-Control'] = 'no-store'

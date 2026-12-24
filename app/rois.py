@@ -172,6 +172,8 @@ def _confirmation_error(result):
 
 def _apply_error_status(error):
     text = (error or '').lower()
+    if text == 'version_conflict':
+        return 409
     if 'timeout' in text or 'sin ack' in text or 'sin confirmación' in text:
         return 504
     return 502
@@ -297,6 +299,11 @@ def create_router(current_user, get_connection, hub):
 
         error = _confirmation_error(result)
         if error:
+            if error == 'version_conflict':
+                raise HTTPException(
+                    409, 'La cámara conserva otra versión de zonas. '
+                    'Se requiere reconciliar las versiones antes de aplicar; '
+                    'no borres su memoria ni sus credenciales.')
             raise HTTPException(_apply_error_status(error), error)
 
         with get_connection() as connection:
